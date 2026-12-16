@@ -1,0 +1,190 @@
+name: Release Signed Public APK
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (must match appVersionName, e.g. v1.0.0)'
+        required: true
+        default: 'v1.0.0'
+      draft:
+        description: 'Create as draft release for manual review first'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  release-public-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Validate release tag, versionName, and signing secrets
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          RELEASE_KEYSTORE_PASSWORD: ${{ secrets.RELEASE_KEYSTORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            TAG="${INPUT_TAG}"
+          fi
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Invalid release tag format: expected vMAJOR.MINOR.PATCH"
+            exit 2
+          fi
+          EXPECTED_VER="${TAG#v}"
+          ACTUAL_VER="$(sed -nE 's/^val appVersionName = "([^"]+)"/\1/p' app/build.gradle.kts | head -n 1)"
+          if [ "$ACTUAL_VER" != "$EXPECTED_VER" ]; then
+            echo "::error::Version mismatch: tag=${TAG} expects appVersionName=${EXPECTED_VER}, got ${ACTUAL_VER}"
+            exit 2
+          fi
+
+          missing=()
+          [ -n "${RELEASE_KEYSTORE_BASE64:-}" ] || missing+=("RELEASE_KEYSTORE_BASE64")
+          [ -n "${RELEASE_KEYSTORE_PASSWORD:-}" ] || missing+=("RELEASE_KEYSTORE_PASSWORD")
+          [ -n "${RELEASE_KEY_ALIAS:-}" ] || missing+=("RELEASE_KEY_ALIAS")
+          [ -n "${RELEASE_KEY_PASSWORD:-}" ] || missing+=("RELEASE_KEY_PASSWORD")
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::error::Missing required GitHub Actions release signing secret(s): ${missing[*]}"
+            exit 2
+          fi
+
+          echo "RELEASE_TAG=${TAG}" >> "$GITHUB_ENV"
+          echo "RELEASE_VERSION=${EXPECTED_VER}" >> "$GITHUB_ENV"
+          echo "RELEASE_PREFLIGHT=PASS tag=${TAG} version=${EXPECTED_VER}"
+
+      - name: Verify public source privacy & zero-log-upload guards
+        run: |
+          python3 -m unittest discover -s tools/security -p 'test_public_repo_guard.py'
+          python3 tools/security/public_repo_guard.py
+          python3 tools/security/public_no_log_upload.py
+
+      - name: Build, test, lint, sign, verify, and audit public APK
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          RELEASE_KEYSTORE_PASSWORD: ${{ secrets.RELEASE_KEYSTORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          set +x
+          umask 077
+          TMP_KS_DIR="$(mktemp -d)"
+          cleanup() {
+            rm -rf "$TMP_KS_DIR" keystore.properties
+          }
+          trap cleanup EXIT
+
+          printf '%s' "$RELEASE_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > "$TMP_KS_DIR/release.keystore"
+          chmod 600 "$TMP_KS_DIR/release.keystore"
+          {
+            printf 'storeFile=%s\n' "$TMP_KS_DIR/release.keystore"
+            printf 'storePassword=%s\n' "$RELEASE_KEYSTORE_PASSWORD"
+            printf 'keyAlias=%s\n' "$RELEASE_KEY_ALIAS"
+            printf 'keyPassword=%s\n' "$RELEASE_KEY_PASSWORD"
+          } > keystore.properties
+          chmod 600 keystore.properties
+
+          chmod +x gradlew
+          ./gradlew --no-daemon --console=plain :app:testReleaseUnitTest :app:lintDebug :app:assembleRelease
+
+          RAW_APK="$(find app/build/outputs/apk/release -maxdepth 1 -type f -name '*.apk' | head -n 1)"
+          test -s "$RAW_APK" || { echo "::error::Release APK not found"; exit 2; }
+
+          BUILD_TOOLS_DIR="$(find "${ANDROID_SDK_ROOT:-${ANDROID_HOME}}/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
+          APKSIGNER="${BUILD_TOOLS_DIR}/apksigner"
+          AAPT="${BUILD_TOOLS_DIR}/aapt"
+          test -x "$APKSIGNER" && test -x "$AAPT" || { echo "::error::Android build-tools missing"; exit 2; }
+
+          mkdir -p release-dist
+          APK_NAME="OnceCar-${RELEASE_TAG}.apk"
+          cp "$RAW_APK" "release-dist/${APK_NAME}"
+
+          "$APKSIGNER" verify --verbose --print-certs "release-dist/${APK_NAME}" > "$TMP_KS_DIR/certs.txt"
+          if grep -qi 'CN=Android Debug' "$TMP_KS_DIR/certs.txt"; then
+            echo "::error::STOP: Debug signing certificate detected; refusing public release"
+            exit 2
+          fi
+          CERT_SHA256="$(sed -nE 's/.*[Cc]ertificate SHA-256 digest: *([[:xdigit:]]+).*/\1/p' "$TMP_KS_DIR/certs.txt" | head -n 1 | tr '[:upper:]' '[:lower:]')"
+          test -n "$CERT_SHA256" || { echo "::error::Failed to extract certificate SHA-256"; exit 2; }
+
+          BADGING="$("$AAPT" dump badging "release-dist/${APK_NAME}")"
+          grep -Fq "package: name='wiki.once.car'" <<< "$BADGING" || { echo "::error::Unexpected package name"; exit 2; }
+          grep -Fq "versionName='${RELEASE_VERSION}'" <<< "$BADGING" || { echo "::error::Unexpected versionName"; exit 2; }
+
+          python3 tools/security/audit_public_apk.py "release-dist/${APK_NAME}"
+
+          (cd release-dist && sha256sum "${APK_NAME}" > "${APK_NAME}.sha256")
+          APK_SHA256="$(awk '{print $1}' "release-dist/${APK_NAME}.sha256")"
+
+          echo "APK_NAME=${APK_NAME}" >> "$GITHUB_ENV"
+          echo "APK_SHA256=${APK_SHA256}" >> "$GITHUB_ENV"
+          echo "CERT_SHA256=${CERT_SHA256}" >> "$GITHUB_ENV"
+          echo "PUBLIC_SIGNED_RELEASE_BUILD=PASS apk=${APK_NAME} cert=${CERT_SHA256}"
+
+      - name: Generate Release Notes and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IS_DRAFT: ${{ inputs.draft }}
+        run: |
+          set -euo pipefail
+          cat > release-dist/release-notes.md <<EOF
+          # OnceCar ${RELEASE_TAG}
+
+          面向未 root Android 手机的非官方无线 CarPlay 发送端应用（基于 [CarDeck](https://github.com/shaonialife/cardeck) 二次开发，MIT License）。
+
+          ## 主要特性
+          - **无线连接与车机兼容**：蓝牙 iAP2 + Wi-Fi 热点 + AirPlay 完整链路，重点适配别克 E5（B233）协议与断连退避恢复，支持在开启 \`sing-box\`（允许绕过 VPN / Allow Bypass）环境下稳定建链。
+          - **隐形虚拟屏与深色桌面**：通过 Shizuku 免 root 创建车机虚拟屏，默认左地图 + 右音乐深色仪表盘，支持通用 UCAR 优先启动、单应用独立 DPI、多指触控、车机旋钮与方向盘媒体键回传，以及 360 切屏自动补关键帧。
+          - **长途稳态音频与媒体同步**：基于 \`/feedback\` \`rxTs\` 去锯齿计算真实漂移与 \`±300 ppm\` 无感微重采样、突发丢帧应急快追恢复、断开连接自动暂停媒体防外放漏音，以及 iAP2 实时曲目进度与封面传输。
+          - **开源离线隐私边界**：完全离线运行，物理移除全部网络日志上报组件与私有凭据，仅保留设备本地日志查看与手动导出。
+
+          ## 系统要求
+          - Android 12 及以上（\`minSdk 31\`）
+          - [Shizuku](https://shizuku.rikka.app/)（无线调试启动即可，免 root）
+
+          ## 校验与签名指纹
+          - **安装包**：\`${APK_NAME}\`（包名 \`wiki.once.car\`）
+          - **APK SHA-256**：\`${APK_SHA256}\`
+          - **签名证书 SHA-256**：\`${CERT_SHA256}\`
+
+          > 请仅在车辆完全停稳后配置与操作，切勿在行驶中操作手机。完整声明见 [DISCLAIMER.md](https://github.com/${GITHUB_REPOSITORY}/blob/main/DISCLAIMER.md)。
+          EOF
+
+          EXTRA_ARGS=()
+          if [ "${IS_DRAFT:-false}" = "true" ]; then
+            EXTRA_ARGS+=(--draft)
+          fi
+
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" "release-dist/${APK_NAME}" "release-dist/${APK_NAME}.sha256" --clobber
+            gh release edit "${RELEASE_TAG}" --title "OnceCar ${RELEASE_TAG}" --notes-file release-dist/release-notes.md
+          else
+            gh release create "${RELEASE_TAG}" \
+              "release-dist/${APK_NAME}" \
+              "release-dist/${APK_NAME}.sha256" \
+              --title "OnceCar ${RELEASE_TAG}" \
+              --notes-file release-dist/release-notes.md \
+              --latest \
+              "${EXTRA_ARGS[@]}"
+          fi
