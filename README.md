@@ -119,3 +119,24 @@ OnceCar 基于开源项目 [CarDeck](https://github.com/shaonialife/cardeck) 二
 - OnceCar 基于 [CarDeck](https://github.com/shaonialife/cardeck) 二次开发，衷心感谢原作者 `lizhihua` 及所有社区贡献者。
 - 本项目沿用原项目 **MIT License**，详见 [LICENSE](LICENSE)；第三方依赖库分别遵循其各自开源协议。
 - 文中提及的 Apple、CarPlay、AirPlay、Buick、UCAR 等名称与商标均归其各自权利人所有，仅用于客观描述兼容目标，不代表任何官方背书或合作关系。
+
+---
+
+<a id="sponsor"></a>
+
+## 赞赏与支持
+
+OnceCar 完全免费开源（MIT License），所有功能均无付费限制。如果这个项目对你有帮助，欢迎请作者喝杯咖啡，感谢你的支持：
+
+<table>
+  <tr>
+    <td align="center" valign="middle">
+      <img src="docs/assets/donate-wechat.jpg" alt="微信赞赏码" width="220" /><br />
+      <b>微信支付</b>
+    </td>
+    <td align="center" valign="middle">
+      <img src="docs/assets/donate-alipay.jpg" alt="支付宝收款码" width="220" /><br />
+      <b>支付宝</b>
+    </td>
+  </tr>
+</table>
