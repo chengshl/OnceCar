@@ -1,0 +1,171 @@
+<?xml version="1.0" encoding="utf-8"?>
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="#000000">
+
+    <!-- 竖屏：上内容 + 下纯黑 3-Tab 栏；横屏：左 68dp Navigation Rail + 右内容 -->
+    <LinearLayout
+        android:id="@+id/rootNavLayout"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:orientation="vertical">
+
+        <FrameLayout
+            android:id="@+id/tabContainer"
+            android:layout_width="match_parent"
+            android:layout_height="0dp"
+            android:layout_weight="1" />
+
+        <View
+            android:id="@+id/navDivider"
+            android:layout_width="match_parent"
+            android:layout_height="1dp"
+            android:background="@color/oled_nav_divider" />
+
+        <LinearLayout
+            android:id="@+id/navBar"
+            android:layout_width="match_parent"
+            android:layout_height="58dp"
+            android:background="#000000"
+            android:gravity="center"
+            android:orientation="horizontal"
+            android:paddingStart="8dp"
+            android:paddingEnd="8dp">
+
+            <!-- Tab 0: 连接 -->
+            <LinearLayout
+                android:id="@+id/navTabConnect"
+                android:layout_width="0dp"
+                android:layout_height="match_parent"
+                android:layout_weight="1"
+                android:background="@drawable/bg_tbtn"
+                android:clickable="true"
+                android:focusable="true"
+                android:gravity="center"
+                android:orientation="vertical">
+
+                <ImageView
+                    android:id="@+id/navIconConnect"
+                    android:layout_width="20dp"
+                    android:layout_height="20dp"
+                    android:importantForAccessibility="no"
+                    android:src="@drawable/ic_tab_connect" />
+
+                <TextView
+                    android:id="@+id/navLabelConnect"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="3dp"
+                    android:text="连接"
+                    android:textColor="@color/m3_primary"
+                    android:textSize="11sp"
+                    android:textStyle="bold" />
+
+                <View
+                    android:id="@+id/navDotConnect"
+                    android:layout_width="4dp"
+                    android:layout_height="4dp"
+                    android:layout_marginTop="3dp"
+                    android:background="@drawable/ic_dot_small"
+                    android:backgroundTint="@color/m3_primary" />
+            </LinearLayout>
+
+            <!-- Tab 1: 车机 -->
+            <LinearLayout
+                android:id="@+id/navTabCar"
+                android:layout_width="0dp"
+                android:layout_height="match_parent"
+                android:layout_weight="1"
+                android:background="@drawable/bg_tbtn"
+                android:clickable="true"
+                android:focusable="true"
+                android:gravity="center"
+                android:orientation="vertical">
+
+                <ImageView
+                    android:id="@+id/navIconCar"
+                    android:layout_width="20dp"
+                    android:layout_height="20dp"
+                    android:importantForAccessibility="no"
+                    android:src="@drawable/ic_car" />
+
+                <TextView
+                    android:id="@+id/navLabelCar"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="3dp"
+                    android:text="车机"
+                    android:textColor="@color/m3_on_var"
+                    android:textSize="11sp" />
+
+                <View
+                    android:id="@+id/navDotCar"
+                    android:layout_width="4dp"
+                    android:layout_height="4dp"
+                    android:layout_marginTop="3dp"
+                    android:background="@drawable/ic_dot_small"
+                    android:backgroundTint="@color/m3_primary"
+                    android:visibility="invisible" />
+            </LinearLayout>
+
+            <!-- Tab 2: 诊断 -->
+            <LinearLayout
+                android:id="@+id/navTabDiag"
+                android:layout_width="0dp"
+                android:layout_height="match_parent"
+                android:layout_weight="1"
+                android:background="@drawable/bg_tbtn"
+                android:clickable="true"
+                android:focusable="true"
+                android:gravity="center"
+                android:orientation="vertical">
+
+                <ImageView
+                    android:id="@+id/navIconDiag"
+                    android:layout_width="20dp"
+                    android:layout_height="20dp"
+                    android:importantForAccessibility="no"
+                    android:src="@drawable/ic_terminal" />
+
+                <TextView
+                    android:id="@+id/navLabelDiag"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="3dp"
+                    android:text="诊断"
+                    android:textColor="@color/m3_on_var"
+                    android:textSize="11sp" />
+
+                <View
+                    android:id="@+id/navDotDiag"
+                    android:layout_width="4dp"
+                    android:layout_height="4dp"
+                    android:layout_marginTop="3dp"
+                    android:background="@drawable/ic_dot_small"
+                    android:backgroundTint="@color/m3_primary"
+                    android:visibility="invisible" />
+            </LinearLayout>
+        </LinearLayout>
+    </LinearLayout>
+
+    <!-- Snackbar（纯黑细描边浮动提示，停在导航栏之上） -->
+    <TextView
+        android:id="@+id/snackbar"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_gravity="bottom"
+        android:layout_marginStart="16dp"
+        android:layout_marginEnd="16dp"
+        android:layout_marginBottom="72dp"
+        android:background="@drawable/bg_dialog_panel"
+        android:drawableStart="@drawable/ic_check_circle_small"
+        android:drawablePadding="9dp"
+        android:drawableTint="@color/m3_primary"
+        android:elevation="8dp"
+        android:gravity="center_vertical"
+        android:padding="13dp"
+        android:textColor="@color/m3_on_inverse"
+        android:textSize="12.5sp"
+        android:visibility="gone" />
+</FrameLayout>

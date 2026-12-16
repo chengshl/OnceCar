@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 设置页菜单项左侧图标片：暗青圆角块 -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android"
+    android:shape="rectangle">
+    <solid android:color="#FF142225" />
+    <stroke android:width="0.8dp" android:color="#FF24393D" />
+    <corners android:radius="8dp" />
+</shape>

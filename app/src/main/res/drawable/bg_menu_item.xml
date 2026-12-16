@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 设置页左栏菜单项底（选中态）：深青玻璃圆角 -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android"
+    android:shape="rectangle">
+    <solid android:color="#CC0F3A40" />
+    <stroke android:width="1dp" android:color="#FF3A7E87" />
+    <corners android:radius="12dp" />
+</shape>

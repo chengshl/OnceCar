@@ -1,0 +1,272 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 首页设置面板：分组纯黑 OLED 卡片（地图交互 / 仪表盘布局 / 快捷导航 / 默认地图应用） -->
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:clipToPadding="false"
+    android:fillViewport="true"
+    android:scrollbars="none">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:paddingStart="16dp"
+        android:paddingTop="12dp"
+        android:paddingEnd="16dp"
+        android:paddingBottom="24dp">
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="4dp"
+            android:layout_marginBottom="12dp"
+            android:text="首页地图、右侧卡片与分屏布局。标注下次连接生效的项将在重连后应用。"
+            android:textColor="@color/m3_on_var"
+            android:textSize="12sp" />
+
+        <!-- 分组 1：地图与交互 -->
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="4dp"
+            android:layout_marginBottom="8dp"
+            android:text="地图与交互"
+            android:textColor="@color/m3_on_var"
+            android:textSize="12sp"
+            android:textStyle="bold" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:background="@drawable/bg_card"
+            android:orientation="vertical">
+
+            <androidx.appcompat.widget.SwitchCompat
+                android:id="@+id/amapCarPage"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:minHeight="54dp"
+                android:paddingStart="16dp"
+                android:paddingTop="10dp"
+                android:paddingEnd="14dp"
+                android:paddingBottom="10dp"
+                android:text="高德手机版车载页面（下次连接生效）"
+                android:textColor="@color/m3_on_surface"
+                android:textSize="14sp"
+                android:thumb="@drawable/sw_thumb"
+                app:track="@drawable/sw_track" />
+
+            <View
+                android:layout_width="match_parent"
+                android:layout_height="1dp"
+                android:layout_marginStart="16dp"
+                android:layout_marginEnd="16dp"
+                android:background="@color/oled_hairline" />
+
+            <androidx.appcompat.widget.SwitchCompat
+                android:id="@+id/tapMapCardFullscreen"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:minHeight="54dp"
+                android:paddingStart="16dp"
+                android:paddingTop="10dp"
+                android:paddingEnd="14dp"
+                android:paddingBottom="10dp"
+                android:text="轻点地图卡片进入全屏"
+                android:textColor="@color/m3_on_surface"
+                android:textSize="14sp"
+                android:thumb="@drawable/sw_thumb"
+                app:track="@drawable/sw_track" />
+        </LinearLayout>
+
+        <!-- 分组 2：仪表盘卡片与分屏 -->
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="4dp"
+            android:layout_marginTop="16dp"
+            android:layout_marginBottom="8dp"
+            android:text="仪表盘布局"
+            android:textColor="@color/m3_on_var"
+            android:textSize="12sp"
+            android:textStyle="bold" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:background="@drawable/bg_card"
+            android:orientation="vertical">
+
+            <TextView
+                android:id="@+id/pinnedCardPicker"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:background="@drawable/bg_tbtn"
+                android:clickable="true"
+                android:drawableEnd="@drawable/ic_chev_right"
+                android:drawableTint="@color/m3_on_var"
+                android:focusable="true"
+                android:gravity="center_vertical"
+                android:minHeight="54dp"
+                android:paddingStart="16dp"
+                android:paddingTop="12dp"
+                android:paddingEnd="14dp"
+                android:paddingBottom="12dp"
+                android:text="右侧卡片：音乐卡片"
+                android:textColor="@color/m3_on_surface"
+                android:textSize="14sp" />
+
+            <View
+                android:layout_width="match_parent"
+                android:layout_height="1dp"
+                android:layout_marginStart="16dp"
+                android:layout_marginEnd="16dp"
+                android:background="@color/oled_hairline" />
+
+            <androidx.appcompat.widget.SwitchCompat
+                android:id="@+id/fixedDashSplit"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:minHeight="54dp"
+                android:paddingStart="16dp"
+                android:paddingTop="10dp"
+                android:paddingEnd="14dp"
+                android:paddingBottom="10dp"
+                android:text="固定仪表盘分屏比例"
+                android:textColor="@color/m3_on_surface"
+                android:textSize="14sp"
+                android:thumb="@drawable/sw_thumb"
+                app:track="@drawable/sw_track" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:paddingStart="16dp"
+                android:paddingEnd="16dp"
+                android:paddingBottom="12dp">
+
+                <TextView
+                    android:id="@+id/fixedDashSplitLabel"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:textColor="@color/m3_on_var"
+                    android:textSize="12sp" />
+
+                <SeekBar
+                    android:id="@+id/fixedDashSplitSeek"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:max="60"
+                    android:progressTint="@color/m3_primary"
+                    android:thumbTint="@color/m3_primary" />
+            </LinearLayout>
+        </LinearLayout>
+
+        <!-- 分组 3：回家 / 公司快捷导航 -->
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="4dp"
+            android:layout_marginTop="16dp"
+            android:layout_marginBottom="8dp"
+            android:text="快捷导航（地图小卡片）"
+            android:textColor="@color/m3_on_var"
+            android:textSize="12sp"
+            android:textStyle="bold" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:background="@drawable/bg_card"
+            android:orientation="vertical">
+
+            <TextView
+                android:id="@+id/navHomeConfig"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:background="@drawable/bg_tbtn"
+                android:clickable="true"
+                android:drawableEnd="@drawable/ic_chev_right"
+                android:drawableTint="@color/m3_on_var"
+                android:focusable="true"
+                android:gravity="center_vertical"
+                android:minHeight="54dp"
+                android:paddingStart="16dp"
+                android:paddingTop="12dp"
+                android:paddingEnd="14dp"
+                android:paddingBottom="12dp"
+                android:text="回家快捷导航：未设置"
+                android:textColor="@color/m3_on_surface"
+                android:textSize="14sp" />
+
+            <View
+                android:layout_width="match_parent"
+                android:layout_height="1dp"
+                android:layout_marginStart="16dp"
+                android:layout_marginEnd="16dp"
+                android:background="@color/oled_hairline" />
+
+            <TextView
+                android:id="@+id/navWorkConfig"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:background="@drawable/bg_tbtn"
+                android:clickable="true"
+                android:drawableEnd="@drawable/ic_chev_right"
+                android:drawableTint="@color/m3_on_var"
+                android:focusable="true"
+                android:gravity="center_vertical"
+                android:minHeight="54dp"
+                android:paddingStart="16dp"
+                android:paddingTop="12dp"
+                android:paddingEnd="14dp"
+                android:paddingBottom="12dp"
+                android:text="公司快捷导航：未设置"
+                android:textColor="@color/m3_on_surface"
+                android:textSize="14sp" />
+        </LinearLayout>
+
+        <!-- 分组 4：默认地图应用 -->
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="4dp"
+            android:layout_marginTop="16dp"
+            android:layout_marginBottom="8dp"
+            android:text="默认地图应用"
+            android:textColor="@color/m3_on_var"
+            android:textSize="12sp"
+            android:textStyle="bold" />
+
+        <LinearLayout
+            android:id="@+id/mapOptions"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical" />
+
+        <TextView
+            android:id="@+id/customMapPicker"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:background="@drawable/bg_card"
+            android:clickable="true"
+            android:drawableEnd="@drawable/ic_chev_right"
+            android:drawableTint="@color/m3_on_var"
+            android:focusable="true"
+            android:gravity="center_vertical"
+            android:minHeight="52dp"
+            android:paddingStart="16dp"
+            android:paddingTop="12dp"
+            android:paddingEnd="14dp"
+            android:paddingBottom="12dp"
+            android:text="自定义地图应用…"
+            android:textColor="@color/m3_primary"
+            android:textSize="14sp"
+            android:textStyle="bold" />
+    </LinearLayout>
+</ScrollView>

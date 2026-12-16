@@ -1,0 +1,49 @@
+*.iml
+.gradle/
+local.properties
+.idea/
+.DS_Store
+build/
+captures/
+.externalNativeBuild/
+.cxx/
+# 参考仓库（GPL/第三方源码，不随本项目分发）
+reference/
+# ZCode 会话产物
+.zcode/
+# 发布签名（绝不入库：私钥泄露即等于任何人可签发你的更新）
+keystore.properties
+*.jks
+*.keystore
+
+# Local deployment settings, signing/certificate material and secret files
+.env
+.env.*
+!.env.example
+*.p12
+*.pfx
+*.pem
+*.key
+*.crt
+*.p8
+*.mobileprovision
+*.secrets
+**/secrets/
+**/private/
+private-deploy/
+*.local.yaml
+*.local.yml
+*.local.json
+
+# Unpublished CarDeck diagnostics and device captures
+CarDeck-log-*.txt
+CarDeck-system-crash*.zip
+bugreport-*.zip
+bugreport_*.zip
+sysdiagnose-*
+*.pcap
+*.pcapng
+*.hprof
+*.har
+*.trace
+*.log

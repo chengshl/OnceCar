@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 车机 Dock 胶囊：与深色玻璃仪表盘卡片统一的半透明暗色玻璃 -->
+<inset xmlns:android="http://schemas.android.com/apk/res/android"
+    android:insetLeft="4dp" android:insetRight="4dp"
+    android:insetTop="5dp" android:insetBottom="5dp">
+    <shape android:shape="rectangle">
+        <gradient android:angle="270" android:startColor="#B3141C28" android:endColor="#CC0B1018" />
+        <stroke android:width="0.7dp" android:color="#30FFFFFF" />
+        <corners android:radius="19dp" />
+    </shape>
+</inset>

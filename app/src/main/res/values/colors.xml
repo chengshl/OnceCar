@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="ic_launcher_background">#FFFFFF</color>
+
+    <!-- OnceCar 纯黑 OLED 防烧屏色调令牌（保持原令牌名兼容全仓引用） -->
+    <color name="m3_surface">#000000</color>
+    <color name="m3_surface_low">#000000</color>
+    <color name="m3_surface_high">#0D1112</color>
+    <color name="m3_surface_highest">#181F21</color>
+    <color name="m3_on_surface">#C8D2D2</color>
+    <color name="m3_on_var">#728080</color>
+    <color name="m3_outline">#546262</color>
+    <color name="m3_outline_var">#1C2224</color>
+    <color name="m3_primary">#5BB8C4</color>
+    <color name="m3_on_primary">#8ADCE6</color>
+    <color name="m3_pri_container">#0F3A40</color>
+    <color name="m3_on_pri_container">#8ADCE6</color>
+    <color name="m3_sec_container">#142225</color>
+    <color name="m3_on_sec_container">#A8C4C8</color>
+    <color name="m3_error">#E08D86</color>
+    <color name="m3_err_container">#2B1210</color>
+    <color name="m3_on_err_container">#F2B8B2</color>
+    <color name="m3_inverse">#141A1C</color>
+    <color name="m3_on_inverse">#DCE6E6</color>
+    <color name="m3_wave_idle">#1E282A</color>
+    <color name="m3_wave_connecting">#2B7A86</color>
+    <color name="m3_wave_connected">#49A6B4</color>
+    <color name="m3_orbit">#162022</color>
+    <color name="m3_ok">#65C28E</color>
+    <color name="m3_ok_dot">#4AA876</color>
+    <color name="m3_amber">#C9A258</color>
+    <color name="m3_console_text">#78B88D</color>
+    <color name="m3_console_bg">#000000</color>
+    <color name="m3_mono_dim">#7E918F</color>
+    <color name="m3_mono_key">#5BB8C4</color>
+
+    <!-- 新版纯黑界面专用语义色 -->
+    <color name="oled_hairline">#1C2224</color>
+    <color name="oled_nav_divider">#1A2022</color>
+    <color name="oled_cta_fill">#0F3A40</color>
+    <color name="oled_cta_disabled">#0B0F10</color>
+    <color name="oled_warn_bg">#140F06</color>
+</resources>
