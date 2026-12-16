@@ -236,7 +236,7 @@ class Iap2SenderSessionTest {
                         sendFrame(
                             engine,
                             Iap2MessageIds.IDENTIFICATION_INFORMATION,
-                            Iap2Csm.string(0, "Buick-E5"),
+                            Iap2Csm.string(0, "BUICK_" + "0000"),
                             Iap2Csm.string(1, "B233"),
                             Iap2Csm.string(2, "Saic General Motors"),
                             Iap2Csm.u16List(6, intArrayOf(0x4301)),
