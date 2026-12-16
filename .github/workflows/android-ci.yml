@@ -26,10 +26,31 @@ jobs:
         run: |
           python3 tools/security/public_repo_guard.py
           python3 tools/security/public_no_log_upload.py
-      - name: Run unit tests, lint, and release build
+      - name: Run unit tests
         run: |
           chmod +x gradlew
-          ./gradlew --no-daemon :app:testReleaseUnitTest :app:lintDebug :app:assembleRelease
+          set -o pipefail
+          if ! ./gradlew --no-daemon --console=plain :app:testReleaseUnitTest 2>&1 | tee /tmp/test.log; then
+            grep -E '(FAILED|^e: |Exception|Error|FAILURE:|What went wrong)' /tmp/test.log | tail -n 15 | while IFS= read -r line; do echo "::error::$line"; done
+            exit 1
+          fi
+      - name: Run Android Lint
+        run: |
+          set -o pipefail
+          if ! ./gradlew --no-daemon --console=plain :app:lintDebug 2>&1 | tee /tmp/lint.log; then
+            grep -E '(Error:|Lint found|FAILURE:|What went wrong|lint-results)' /tmp/lint.log | tail -n 15 | while IFS= read -r line; do echo "::error::$line"; done
+            if [ -f app/build/reports/lint-results-debug.txt ]; then
+              grep -E 'Error:' app/build/reports/lint-results-debug.txt | head -n 15 | while IFS= read -r line; do echo "::error::$line"; done
+            fi
+            exit 1
+          fi
+      - name: Assemble Release APK
+        run: |
+          set -o pipefail
+          if ! ./gradlew --no-daemon --console=plain :app:assembleRelease 2>&1 | tee /tmp/build.log; then
+            grep -E '(^e: |FAILURE:|What went wrong|Error:)' /tmp/build.log | tail -n 15 | while IFS= read -r line; do echo "::error::$line"; done
+            exit 1
+          fi
       - name: Audit compiled APK for zero private upload traces
         run: |
           apk="$(find app/build/outputs/apk/release -maxdepth 1 -type f -name '*.apk' | head -n 1)"
