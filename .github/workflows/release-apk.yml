@@ -126,7 +126,9 @@ jobs:
           print(base64.b64encode(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")).decode("ascii"))
           PY
           )"
-          ./gradlew --no-daemon --console=plain :app:testReleaseUnitTest :app:lintDebug :app:assembleRelease
+          ./gradlew --no-daemon --console=plain :app:testReleaseUnitTest
+          ./gradlew --no-daemon --console=plain :app:lintDebug
+          ./gradlew --no-daemon --console=plain :app:assembleRelease
 
           RAW_APK="$(find app/build/outputs/apk/release -maxdepth 1 -type f -name '*.apk' | head -n 1)"
           test -s "$RAW_APK" || { echo "::error::Release APK not found"; exit 2; }
