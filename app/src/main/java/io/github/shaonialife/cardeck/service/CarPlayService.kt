@@ -10,6 +10,7 @@ import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import io.github.shaonialife.cardeck.MainActivity
+import io.github.shaonialife.cardeck.R
 import io.github.shaonialife.cardeck.util.DebugFileLog
 
 /**
@@ -87,19 +88,25 @@ class CarPlayService : Service() {
             val manager =
                 getSystemService(Context.MEDIA_PROJECTION_SERVICE) as android.media.projection.MediaProjectionManager
             val projection = manager.getMediaProjection(code, data)
-            // Android 14+：createVirtualDisplay 前必须注册回调（资源管理强制）
-            projection?.registerCallback(
-                object : android.media.projection.MediaProjection.Callback() {
-                    override fun onStop() {
-                        mediaProjection = null
-                        // 关键诊断：授权丢失会导致音频/镜像不可用（此前只写 logcat，HKS 加密看不到）
-                        fileLog("SVC: MediaProjection 被系统停止（onStop）——音频/镜像需重新授权")
-                    }
-                },
-                android.os.Handler(android.os.Looper.getMainLooper()),
-            )
-            mediaProjection = projection
             if (projection != null) {
+                // Android 14+：createVirtualDisplay 前必须注册回调（资源管理强制）
+                projection.registerCallback(
+                    object : android.media.projection.MediaProjection.Callback() {
+                        override fun onStop() {
+                            // 仅当当前槽位仍指向本实例时才清零，防止已失效旧投影的迟到 onStop() 误清新建投影
+                            if (projectionSlot.onSystemStopped(projection)) {
+                                // 关键诊断：授权丢失会导致音频/镜像不可用（此前只写 logcat，HKS 加密看不到）
+                                fileLog("SVC: MediaProjection 被系统停止（onStop）——音频/镜像需重新授权")
+                            } else {
+                                fileLog("SVC: 忽略已替换/已清理旧 MediaProjection 的迟到 onStop()")
+                            }
+                        }
+                    },
+                    android.os.Handler(android.os.Looper.getMainLooper()),
+                )
+                projectionSlot.install(projection) { stale ->
+                    runCatching { stale.stop() }
+                }
                 fileLog("SVC: MediaProjection 就绪（投影创建成功）")
             } else {
                 fileLog("SVC: getMediaProjection 返回 null（授权结果已失效？）")
@@ -126,10 +133,11 @@ class CarPlayService : Service() {
     override fun onDestroy() {
         releaseLocks()
         // Android 14+：MediaProjection 与前台的 mediaProjection 类型绑定——
-        // 保活服务停止（如用户点「断开连接」）时系统会连带停止投影。
+        // 保活服务停止时主动清零并停止残余投影（不清理 pendingProjectionResult，防止影响紧随其后的新授权）。
+        val cleared = projectionSlot.invalidate { stale -> runCatching { stale.stop() } }
         fileLog(
             "SVC: onDestroy（保活服务停止）mediaProjection=" +
-                (if (mediaProjection != null) "仍在（即将被系统回收）" else "null"),
+                (if (cleared) "已随服务停止主动清理" else "null"),
         )
         super.onDestroy()
     }
@@ -145,9 +153,11 @@ class CarPlayService : Service() {
         private const val CHANNEL_ID = "carplay_connection"
         private const val NOTIFICATION_ID = 1
 
-        /** 镜像模式：授权后由 MainActivity 写入；服务重声明 FGS 类型后方可创建虚拟屏。 */
-        @Volatile
-        var mediaProjection: android.media.projection.MediaProjection? = null
+        private val projectionSlot = MediaProjectionSlot<android.media.projection.MediaProjection>()
+
+        /** 镜像/音频采集投影：授权后由服务写入；断开/停止服务时同步失效，避免秒重连复用垂死投影。 */
+        val mediaProjection: android.media.projection.MediaProjection?
+            get() = projectionSlot.current
 
         /** 授权结果暂存：由服务在前台类型升级后调用 getMediaProjection（Android 14+ 顺序要求）。 */
         @Volatile
@@ -158,17 +168,21 @@ class CarPlayService : Service() {
         }
 
         fun stop(context: Context) {
+            // 同步清空投影引用与待消费授权，杜绝 stopService 异步销毁窗口内立刻重连误判权限仍有效
+            pendingProjectionResult = null
+            projectionSlot.invalidate { stale -> runCatching { stale.stop() } }
             context.stopService(Intent(context, CarPlayService::class.java))
         }
     }
 
     private fun buildNotification(): Notification {
+        val appName = getString(R.string.app_name)
         val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             manager.createNotificationChannel(
                 NotificationChannel(
                     CHANNEL_ID,
-                    "OnceCar 连接",
+                    "$appName 连接",
                     NotificationManager.IMPORTANCE_LOW,
                 ).apply {
                     description = "保持与车机的连接"
@@ -189,7 +203,7 @@ class CarPlayService : Service() {
         return NotificationCompat
             .Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
-            .setContentTitle("OnceCar 运行中")
+            .setContentTitle("$appName 运行中")
             .setContentText("锁屏保活运行中 · 点开应用可查看状态")
             .setContentIntent(contentIntent)
             .setAutoCancel(false)

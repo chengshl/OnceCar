@@ -1,9 +1,9 @@
 package io.github.shaonialife.cardeck.video
 
 import android.media.MediaCodec
-import android.net.Network
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
+import android.net.Network
 import android.view.Surface
 import io.github.shaonialife.cardeck.airplay.AirPlayCrypto
 import io.github.shaonialife.cardeck.airplay.BinaryPlist
@@ -12,6 +12,7 @@ import io.github.shaonialife.cardeck.net.CarPlayNetworkSockets
 import java.io.ByteArrayOutputStream
 import java.net.InetAddress
 import java.net.Socket
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
@@ -64,8 +65,9 @@ class VideoSender(
     private var encoder: MediaCodec? = null
     private var inputSurface: Surface? = null
     private val running = AtomicBoolean(false)
+    @Volatile private var suppressOnEndedCallback = false
     private val lastStreamWriteAt = AtomicLong(0L)
-    private val pendingResendConfig = AtomicBoolean(false)
+    private val recoveryScheduler = VideoRecoveryScheduler()
     @Volatile private var lastAvccBody: ByteArray? = null
     private var frameCounter = 0L
     private var configSent = false
@@ -132,26 +134,27 @@ class VideoSender(
                 stop()
                 return false
             }
-            val bitrate =
-                (
-                    ((width * height * 6L).toInt()).coerceIn(2_000_000, 10_000_000) *
-                        if (targetFps >= 60) 1.5f else 1f
-                ).toInt().coerceAtMost(15_000_000)
-            log("VIDEO: 启动编码器 ${width}x$height@$targetFps ${bitrate / 1_000_000}Mbps（端口已连通）")
-
-            val format =
-                MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
-                    setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                    setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
-                    setInteger(MediaFormat.KEY_FRAME_RATE, targetFps)
-                    setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
-                }
-            val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-            codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-            val surface = codec.createInputSurface()
-            codec.start()
+            val profile = computeEncoderProfile(width, height, targetFps)
+            val configured = configureVideoEncoder(profile)
+            val codec = configured.codec
             encoder = codec
+            val surface = codec.createInputSurface()
             inputSurface = surface
+            codec.start()
+            log(
+                "VIDEO: 启动编码器 ${width}x$height@${profile.frameRate} " +
+                    "%.1fMbps".format(Locale.US, profile.bitrateBps / 1_000_000.0) +
+                    " gop=${profile.iFrameIntervalSec}s" +
+                    " mode=${if (configured.appliedVbr) "VBR" else "default"}" +
+                    " qp=${
+                        if (configured.appliedQpBounds) {
+                            "I:${profile.minQpI}..${profile.maxQp}/P:${profile.minQpP}..${profile.maxQp}"
+                        } else {
+                            "auto"
+                        }
+                    }" +
+                    " codec=${configured.codecName}（端口已连通）",
+            )
             running.set(true)
             lastStreamWriteAt.set(android.os.SystemClock.uptimeMillis())
             lastKeepAliveAt = android.os.SystemClock.uptimeMillis()
@@ -177,19 +180,111 @@ class VideoSender(
         }
     }
 
+    private data class ConfiguredEncoder(
+        val codec: MediaCodec,
+        val codecName: String,
+        val appliedVbr: Boolean,
+        val appliedQpBounds: Boolean,
+    )
+
+    private fun buildVideoFormat(
+        profile: EncoderProfile,
+        useVbr: Boolean,
+        useQpBounds: Boolean,
+    ): MediaFormat =
+        MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
+            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+            setInteger(MediaFormat.KEY_BIT_RATE, profile.bitrateBps)
+            setInteger(MediaFormat.KEY_FRAME_RATE, profile.frameRate)
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, profile.iFrameIntervalSec)
+            if (useVbr) {
+                setInteger(MediaFormat.KEY_BITRATE_MODE, profile.bitrateMode)
+            }
+            if (useQpBounds) {
+                setInteger(MediaFormat.KEY_VIDEO_QP_I_MIN, profile.minQpI)
+                setInteger(MediaFormat.KEY_VIDEO_QP_I_MAX, profile.maxQp)
+                setInteger(MediaFormat.KEY_VIDEO_QP_P_MIN, profile.minQpP)
+                setInteger(MediaFormat.KEY_VIDEO_QP_P_MAX, profile.maxQp)
+            }
+        }
+
+    /**
+     * 配置 H.264 硬编码器：优先启用 VBR 与 QP 下限，防止静止桌面/停靠页把码率预算全砸进超大 I 帧；
+     * 若个别 ROM 编码器拒绝增强参数，自动释放并重建实例回退至基础编码配置，保证不断链。
+     */
+    private fun configureVideoEncoder(profile: EncoderProfile): ConfiguredEncoder {
+        val primary = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+        val primaryName = runCatching { primary.name }.getOrDefault("avc")
+        val caps =
+            runCatching { primary.codecInfo.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC) }
+                .getOrNull()
+        val vbrSupported =
+            caps?.encoderCapabilities?.isBitrateModeSupported(profile.bitrateMode) == true
+        val qpBoundsSupported =
+            caps?.isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_QpBounds) == true
+
+        val tunedFormat = buildVideoFormat(profile, useVbr = vbrSupported, useQpBounds = qpBoundsSupported)
+        return try {
+            primary.configure(tunedFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            ConfiguredEncoder(
+                codec = primary,
+                codecName = primaryName,
+                appliedVbr = vbrSupported,
+                appliedQpBounds = qpBoundsSupported,
+            )
+        } catch (error: Exception) {
+            if (!vbrSupported && !qpBoundsSupported) {
+                runCatching { primary.release() }
+                throw error
+            }
+            log("VIDEO: VBR/QP 编码增强参数被拒绝（$primaryName），回退基础配置 - ${error.message}")
+            runCatching { primary.release() }
+            val fallback = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+            val fallbackName = runCatching { fallback.name }.getOrDefault(primaryName)
+            try {
+                fallback.configure(
+                    buildVideoFormat(profile, useVbr = false, useQpBounds = false),
+                    null,
+                    null,
+                    MediaCodec.CONFIGURE_FLAG_ENCODE,
+                )
+                ConfiguredEncoder(
+                    codec = fallback,
+                    codecName = fallbackName,
+                    appliedVbr = false,
+                    appliedQpBounds = false,
+                )
+            } catch (fallbackError: Exception) {
+                runCatching { fallback.release() }
+                throw fallbackError
+            }
+        }
+    }
+
     /**
      * 主动请求编码器立即输出一帧 IDR 关键帧（360 环视退出、车机切回 CarPlay 或建链首帧确认用）。
-     * [resendConfig]=true 时在下一帧 IDR 之前重发一次明文 VideoConfig（SPS/PPS），促进车机解码器重建画面。
+     * [resendConfig]=true 时在下一帧 IDR 之前重发一次明文 VideoConfig（SPS/PPS），
+     * 并安排一次延迟二次补发以覆盖车机 Surface/解码器晚于信令重建的窗口。
      */
     fun requestSyncFrame(
         resendConfig: Boolean = false,
         reason: String = "切屏恢复",
     ) {
         if (!running.get()) return
-        if (resendConfig) {
-            pendingResendConfig.set(true)
-        }
+        recoveryScheduler.onSyncRequested(
+            nowMs = android.os.SystemClock.uptimeMillis(),
+            resendConfig = resendConfig,
+            reason = reason,
+        )
         val codec = encoder ?: return
+        submitSyncFrameRequest(codec, resendConfig = resendConfig, reason = reason)
+    }
+
+    private fun submitSyncFrameRequest(
+        codec: MediaCodec,
+        resendConfig: Boolean,
+        reason: String,
+    ) {
         val params =
             android.os.Bundle().apply {
                 putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
@@ -199,9 +294,24 @@ class VideoSender(
             .onFailure { log("VIDEO: 请求同步关键帧失败（reason=$reason）- ${it.message}") }
     }
 
+    private fun maybeTriggerRecoveryFollowUp(codec: MediaCodec) {
+        if (!running.get()) return
+        val reason = recoveryScheduler.pollFollowUpReason(android.os.SystemClock.uptimeMillis()) ?: return
+        submitSyncFrameRequest(codec, resendConfig = true, reason = reason)
+    }
+
+    /**
+     * 车机接管/借用主屏期间的主动暂停停止：
+     * 停掉本轮编码器与视频 TCP 连接，但抑制 [onEnded] 回调，不触发整条 CarPlay 会话退役。
+     */
+    fun stopSilently() {
+        suppressOnEndedCallback = true
+        stop()
+    }
+
     fun stop() {
         running.set(false)
-        pendingResendConfig.set(false)
+        recoveryScheduler.reset()
         lastAvccBody = null
         runCatching { encoder?.stop() }
         runCatching { encoder?.release() }
@@ -255,6 +365,7 @@ class VideoSender(
                     }
                 when {
                     index == MediaCodec.INFO_TRY_AGAIN_LATER -> {
+                        maybeTriggerRecoveryFollowUp(codec)
                         maybeSendKeepAlive(output)
                         continue
                     }
@@ -272,6 +383,7 @@ class VideoSender(
                             sendVideoFrame(buffer, bufferInfo.size, flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0, output)
                         }
                         codec.releaseOutputBuffer(index, false)
+                        maybeTriggerRecoveryFollowUp(codec)
                         maybeSendKeepAlive(output)
                     }
                 }
@@ -279,11 +391,17 @@ class VideoSender(
         } catch (error: Exception) {
             // 视频数据口断开（如接收端屏幕关闭收摊会话）：只终止推流，绝不冒泡——
             // 后台线程未捕获异常会杀死整个进程（曾导致锁屏后 app 消失）
-            log("VIDEO: 推流中止 - ${error.message}（等待接收端恢复后重连）")
+            if (suppressOnEndedCallback) {
+                log("VIDEO: 主屏视频流按归属变更主动暂停（等待车机切回重建）")
+            } else {
+                log("VIDEO: 推流中止 - ${error.message}（等待接收端恢复后重连）")
+            }
         } finally {
             stop()
-            // 会话真实结束信号（静默降噪解除 / 状态收尾）
-            runCatching { onEnded?.invoke() }
+            // 仅非主动暂停退出时上报会话结束信号，避免切屏单流 TEARDOWN 误杀整条 CarPlay 会话
+            if (!suppressOnEndedCallback) {
+                runCatching { onEnded?.invoke() }
+            }
         }
     }
 
@@ -383,12 +501,15 @@ class VideoSender(
             log("VIDEO: 丢弃一帧（config 尚未发送）")
             return
         }
+        if (!keyFrame && recoveryScheduler.shouldDropNonKeyFrame(android.os.SystemClock.uptimeMillis())) {
+            return
+        }
         val annexB = ByteArray(size)
         buffer.get(annexB)
         val plain = packAnnexBToAvcc(annexB)
         if (plain.isEmpty()) return
 
-        if (keyFrame && pendingResendConfig.compareAndSet(true, false)) {
+        if (keyFrame && recoveryScheduler.consumeResendConfigOnKeyFrame()) {
             lastAvccBody?.let { avcc ->
                 val cfgHeader = buildVideoConfigHeader(avcc.size, width, height)
                 output.write(cfgHeader)
@@ -515,6 +636,65 @@ class VideoSender(
 
         /** 屏幕流 keepAlive 间隔（catplay `DEFAULT_KEEP_ALIVE` = 1s）。 */
         private const val KEEPALIVE_INTERVAL_MS = 1_000L
+
+        /**
+         * 周期关键帧间隔（秒）。切屏恢复仍由 [requestSyncFrame] 立即强制出 IDR，
+         * 将常规 GOP 从 1s 放宽至 2s 可把静止页周期 I 帧冲击频率直接减半。
+         */
+        internal const val DEFAULT_I_FRAME_INTERVAL_SEC = 2
+
+        /**
+         * QP 下限与上限（Android 12+ 标准 Codec2 键）。
+         * 实车依据（2026-12-17 别克 E5 B233 + 索尼 Xperia 1 V）：9Mbps + 未设 VBR/QP 下限时，
+         * 静止桌面 30fps 心跳 P 帧极小，码控为凑满目标码率将 QP 一路压到近无损，
+         * 导致同一静态桌面 I 帧从首帧 24KB 膨胀 11 倍至 274~294KB（每 2 秒一帧），持续压迫车机解码器。
+         * 限制 I 帧最小 QP=22、P 帧最小 QP=20 可在保持文字/地图清晰度的同时将静态 I 帧峰值压低数倍。
+         */
+        internal const val MIN_QP_I_FRAME = 22
+        internal const val MIN_QP_P_FRAME = 20
+        internal const val MAX_QP_FRAME = 42
+
+        /** 编码器码控与关键帧参数（纯数据结构，便于单测锁住码率与 QP 边界）。 */
+        internal data class EncoderProfile(
+            val bitrateBps: Int,
+            val frameRate: Int,
+            val iFrameIntervalSec: Int,
+            val bitrateMode: Int,
+            val minQpI: Int,
+            val minQpP: Int,
+            val maxQp: Int,
+        )
+
+        /**
+         * 按分辨率与目标帧率计算均衡的 VBR 编码配置：
+         * - 30fps 基线按 4 bit/pixel 落在 2~6 Mbps，60fps 上浮 1.35× 且封顶 8 Mbps；
+         * - 别克 E5（1972×520@60）从原先 9.2 Mbps 降至 5.5 Mbps VBR + GOP 2s + QP 下限，
+         *   兼顾高动态导航清晰度与车机解码缓冲稳态。
+         */
+        internal fun computeEncoderProfile(
+            width: Int,
+            height: Int,
+            targetFps: Int,
+        ): EncoderProfile {
+            val safeFps = targetFps.coerceIn(15, 60)
+            val pixels = width.coerceAtLeast(2).toLong() * height.coerceAtLeast(2).toLong()
+            val baseBitrate = (pixels * 4L).coerceIn(2_000_000L, 6_000_000L)
+            val scaledBitrate =
+                if (safeFps >= 60) {
+                    (baseBitrate * 135L / 100L).coerceAtMost(8_000_000L)
+                } else {
+                    baseBitrate
+                }
+            return EncoderProfile(
+                bitrateBps = scaledBitrate.toInt(),
+                frameRate = safeFps,
+                iFrameIntervalSec = DEFAULT_I_FRAME_INTERVAL_SEC,
+                bitrateMode = MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR,
+                minQpI = MIN_QP_I_FRAME,
+                minQpP = MIN_QP_P_FRAME,
+                maxQp = MAX_QP_FRAME,
+            )
+        }
 
         /**
          * 将 AnnexB 码流一次性打包为 4 字节大端长度前缀的 AVCC 序列（零中间 NAL 拷贝）。

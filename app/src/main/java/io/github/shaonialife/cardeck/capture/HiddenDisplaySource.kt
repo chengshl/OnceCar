@@ -71,6 +71,10 @@ class HiddenDisplaySource(
         return ok
     }
 
+    /** 切屏单流 TEARDOWN/SETUP 期间热切换（或解绑）编码输出 Surface，不重建虚拟屏。 */
+    fun swapOutputSurface(surface: Surface?): Boolean =
+        VirtualLauncher.swapOutputSurface(surface)
+
     override fun detach() {
         VirtualLauncher
             .detach()

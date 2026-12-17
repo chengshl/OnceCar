@@ -12,7 +12,7 @@ plugins {
  * 经典原因（系统只看 versionCode，填小了用户装不上新包，且不会有任何提示）。
  * 0.x 表示实验性阶段；发布前只需改这一行。
  */
-val appVersionName = "1.0.0"
+val appVersionName = "1.1.0"
 val appVersionCode =
     appVersionName
         .split(".")
@@ -44,6 +44,13 @@ android {
         // Human-readable release version is Beijing time yyyyMMddHHmmss.
         // The integer versionCode stays separate for Android upgrade ordering.
         versionName = System.getenv("CARDECK_RELEASE_VERSION_NAME") ?: appVersionName
+        // 构建期将当次提交的中文版本标题与更新说明以 Base64 JSON 写入资源，供离线查看当前版本更新内容。
+        val installedReleaseNotesB64 =
+            System.getenv("CARDECK_INSTALLED_RELEASE_NOTES_B64")
+                ?.trim()
+                ?.takeIf { it.matches(Regex("[A-Za-z0-9+/=]{1,12288}")) }
+                .orEmpty()
+        resValue("string", "cardeck_installed_release_notes_b64", installedReleaseNotesB64)
     }
 
     signingConfigs {

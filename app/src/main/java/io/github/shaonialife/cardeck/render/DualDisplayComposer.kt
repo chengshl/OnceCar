@@ -16,6 +16,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -307,8 +308,56 @@ class DualDisplayComposer(
         mapInput?.surfaceTexture?.setDefaultBufferSize(width, height)
     }
 
+    private class SurfaceSwapRequest(
+        val surface: Surface?,
+        val latch: CountDownLatch = CountDownLatch(1),
+        @Volatile var success: Boolean = false,
+    )
+
+    private val surfaceSwapLock = Any()
+
+    @Volatile
+    private var pendingSurfaceSwap: SurfaceSwapRequest? = null
+
+    /**
+     * 在保持全部虚拟屏与 GL 上下文存活的前提下，热切换（或暂时解绑）编码器输出 Surface。
+     * - 传入 `null`：仅销毁当前 EGLWindowSurface 并暂停向编码器送帧（车机占屏单流 TEARDOWN 期间）；
+     * - 传入新编码器 `Surface`：立即绑定新 EGLWindowSurface 并全量重绘首帧（切回重建流时零延迟出画）。
+     */
+    fun swapOutputSurface(
+        newSurface: Surface?,
+        timeoutMs: Long = 1_500L,
+    ): Boolean {
+        if (!running.get()) return false
+        val request = SurfaceSwapRequest(newSurface)
+        val superseded =
+            synchronized(surfaceSwapLock) {
+                val previous = pendingSurfaceSwap
+                pendingSurfaceSwap = request
+                previous
+            }
+        superseded?.latch?.countDown()
+        return try {
+            request.latch.await(timeoutMs, TimeUnit.MILLISECONDS) && request.success
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            false
+        }
+    }
+
+    private fun failPendingSurfaceSwap() {
+        val pending =
+            synchronized(surfaceSwapLock) {
+                val prev = pendingSurfaceSwap
+                pendingSurfaceSwap = null
+                prev
+            }
+        pending?.latch?.countDown()
+    }
+
     fun stop() {
         if (!running.getAndSet(false)) return
+        failPendingSurfaceSwap()
         glThread?.interrupt()
         glThread = null
     }
@@ -347,7 +396,25 @@ class DualDisplayComposer(
         checkEgl(display != EGL14.EGL_NO_DISPLAY, "eglGetDisplay")
         checkEgl(EGL14.eglInitialize(display, IntArray(2), 0, IntArray(2), 1), "eglInitialize")
 
-        val attribs =
+        val attribsWithPbuffer =
+            intArrayOf(
+                EGL14.EGL_RED_SIZE,
+                8,
+                EGL14.EGL_GREEN_SIZE,
+                8,
+                EGL14.EGL_BLUE_SIZE,
+                8,
+                EGL14.EGL_ALPHA_SIZE,
+                8,
+                EGL14.EGL_RENDERABLE_TYPE,
+                EGL14.EGL_OPENGL_ES2_BIT,
+                EGL14.EGL_SURFACE_TYPE,
+                EGL14.EGL_WINDOW_BIT or EGL14.EGL_PBUFFER_BIT,
+                EGL_RECORDABLE_ANDROID,
+                1,
+                EGL14.EGL_NONE,
+            )
+        val attribsWindowOnly =
             intArrayOf(
                 EGL14.EGL_RED_SIZE,
                 8,
@@ -365,23 +432,39 @@ class DualDisplayComposer(
             )
         val configs = arrayOfNulls<EGLConfig>(1)
         val num = IntArray(1)
-        checkEgl(
-            EGL14.eglChooseConfig(display, attribs, 0, configs, 0, 1, num, 0) && num[0] > 0,
-            "eglChooseConfig",
-        )
+        val pbufferSupported =
+            EGL14.eglChooseConfig(display, attribsWithPbuffer, 0, configs, 0, 1, num, 0) && num[0] > 0
+        if (!pbufferSupported) {
+            checkEgl(
+                EGL14.eglChooseConfig(display, attribsWindowOnly, 0, configs, 0, 1, num, 0) && num[0] > 0,
+                "eglChooseConfig",
+            )
+        }
+        val chosenConfig = configs[0]!!
         val context: EGLContext =
             EGL14.eglCreateContext(
                 display,
-                configs[0],
+                chosenConfig,
                 EGL14.EGL_NO_CONTEXT,
                 intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE),
                 0,
             )
         checkEgl(context != EGL14.EGL_NO_CONTEXT, "eglCreateContext")
-        val outputSurface: EGLSurface =
+        val pbufferSurface: EGLSurface =
+            if (pbufferSupported) {
+                EGL14.eglCreatePbufferSurface(
+                    display,
+                    chosenConfig,
+                    intArrayOf(EGL14.EGL_WIDTH, 1, EGL14.EGL_HEIGHT, 1, EGL14.EGL_NONE),
+                    0,
+                )
+            } else {
+                EGL14.EGL_NO_SURFACE
+            }
+        var outputSurface: EGLSurface =
             EGL14.eglCreateWindowSurface(
                 display,
-                configs[0],
+                chosenConfig,
                 output,
                 intArrayOf(EGL14.EGL_NONE),
                 0,
@@ -905,6 +988,31 @@ class DualDisplayComposer(
         onSurfacesReady?.invoke(dock.surface, app.surface, hi?.surface, map?.surface)
         startLatch?.countDown()
 
+        fun detachWindowSurface() {
+            if (outputSurface == EGL14.EGL_NO_SURFACE) return
+            if (pbufferSurface != EGL14.EGL_NO_SURFACE) {
+                EGL14.eglMakeCurrent(display, pbufferSurface, pbufferSurface, context)
+            } else {
+                EGL14.eglMakeCurrent(display, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
+            }
+            runCatching { EGL14.eglDestroySurface(display, outputSurface) }
+            outputSurface = EGL14.EGL_NO_SURFACE
+        }
+
+        fun drainPausedInputs() {
+            if (pbufferSurface == EGL14.EGL_NO_SURFACE) return
+            for (input in listOfNotNull(dock, app, hi, map, pinned)) {
+                if (input.hasNewFrame) {
+                    input.hasNewFrame = false
+                    runCatching {
+                        input.surfaceTexture.updateTexImage()
+                        input.hasContent = true
+                        input.frameCount++
+                    }
+                }
+            }
+        }
+
         // ---- 合成循环 ----
         // 有输入新帧：按目标帧率（1000/targetFps）节流合成。
         // 无新帧（界面静止，如启动器/阅读页/地图停靠）：以 33ms 心跳重复合成最后一帧内容——
@@ -912,7 +1020,71 @@ class DualDisplayComposer(
         // 2026-10-09 实测踩坑：触摸其实送到了，只是没有帧能反映出来）。
         try {
             var lastComposeAt = android.os.SystemClock.uptimeMillis()
+            var lastPausedDrainAt = lastComposeAt
             while (running.get()) {
+                val swapReq =
+                    synchronized(surfaceSwapLock) {
+                        val req = pendingSurfaceSwap
+                        pendingSurfaceSwap = null
+                        req
+                    }
+                if (swapReq != null) {
+                    try {
+                        val nextSurface = swapReq.surface
+                        if (nextSurface == null) {
+                            detachWindowSurface()
+                            swapReq.success = true
+                        } else {
+                            detachWindowSurface()
+                            val created =
+                                EGL14.eglCreateWindowSurface(
+                                    display,
+                                    chosenConfig,
+                                    nextSurface,
+                                    intArrayOf(EGL14.EGL_NONE),
+                                    0,
+                                )
+                            if (created != EGL14.EGL_NO_SURFACE &&
+                                EGL14.eglMakeCurrent(display, created, created, context)
+                            ) {
+                                outputSurface = created
+                                composeFrame(fullRedraw = true)
+                                lastComposeAt = android.os.SystemClock.uptimeMillis()
+                                swapReq.success = true
+                            } else {
+                                Log.w(TAG, "swapOutputSurface: eglCreateWindowSurface/eglMakeCurrent 失败")
+                                if (created != EGL14.EGL_NO_SURFACE) {
+                                    runCatching { EGL14.eglDestroySurface(display, created) }
+                                }
+                                if (pbufferSurface != EGL14.EGL_NO_SURFACE) {
+                                    EGL14.eglMakeCurrent(display, pbufferSurface, pbufferSurface, context)
+                                } else {
+                                    EGL14.eglMakeCurrent(
+                                        display,
+                                        EGL14.EGL_NO_SURFACE,
+                                        EGL14.EGL_NO_SURFACE,
+                                        EGL14.EGL_NO_CONTEXT,
+                                    )
+                                }
+                                swapReq.success = false
+                            }
+                        }
+                    } catch (error: Exception) {
+                        Log.w(TAG, "swapOutputSurface 异常: ${error.message}")
+                        swapReq.success = false
+                    } finally {
+                        swapReq.latch.countDown()
+                    }
+                }
+                if (outputSurface == EGL14.EGL_NO_SURFACE) {
+                    val nowPaused = android.os.SystemClock.uptimeMillis()
+                    if (nowPaused - lastPausedDrainAt >= 100L) {
+                        drainPausedInputs()
+                        lastPausedDrainAt = nowPaused
+                    }
+                    Thread.sleep(12L)
+                    continue
+                }
                 val hasNew =
                     overlayDirty ||
                         dock.hasNewFrame ||
@@ -931,6 +1103,7 @@ class DualDisplayComposer(
             }
         } catch (_: InterruptedException) {
         } finally {
+            failPendingSurfaceSwap()
             runCatching { GLES20.glDeleteProgram(program) }
             runCatching { GLES20.glDeleteProgram(overlayProgram) }
             val oesTextures =
@@ -977,7 +1150,12 @@ class DualDisplayComposer(
                     EGL14.EGL_NO_CONTEXT,
                 )
             }
-            runCatching { EGL14.eglDestroySurface(display, outputSurface) }
+            if (outputSurface != EGL14.EGL_NO_SURFACE) {
+                runCatching { EGL14.eglDestroySurface(display, outputSurface) }
+            }
+            if (pbufferSurface != EGL14.EGL_NO_SURFACE) {
+                runCatching { EGL14.eglDestroySurface(display, pbufferSurface) }
+            }
             runCatching { EGL14.eglDestroyContext(display, context) }
             runCatching { EGL14.eglTerminate(display) }
         }

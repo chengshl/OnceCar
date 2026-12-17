@@ -54,6 +54,7 @@ class SessionStateMachineTest {
 
         val started = sm.reduce(SessionEvent.StreamStarted(pairing.attemptId))
         assertTrue(started.current is SessionPhase.Streaming)
+        assertTrue(started.effects.contains(SessionEffect.SetPhaseHint(null)))
         assertFalse(sm.isStartingAttempt())
         assertTrue(sm.isStreaming())
 

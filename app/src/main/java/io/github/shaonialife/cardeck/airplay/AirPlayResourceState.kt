@@ -74,6 +74,11 @@ internal class AirPlayResourceState {
         return true
     }
 
+    data class ScreenRecoveryAction(
+        val resendConfig: Boolean,
+        val reason: String,
+    )
+
     @Synchronized
     fun isScreenOwnedByController(): Boolean = screenEntity == ENTITY_CONTROLLER
 
@@ -200,7 +205,7 @@ internal class AirPlayResourceState {
     }
 
     @Synchronized
-    fun toModesChangedCommand(includeAudioResource: Boolean = true): Map<String, Any?> {
+    fun toModesParams(includeAudioResource: Boolean = true): Map<String, Any?> {
         val resources =
             buildList {
                 add(
@@ -221,23 +226,38 @@ internal class AirPlayResourceState {
                 }
             }
         return linkedMapOf(
-            "type" to "modesChanged",
-            "params" to
-                linkedMapOf(
-                    "appStates" to
-                        listOf(
-                            linkedMapOf<String, Any?>("appStateID" to APP_STATE_PHONE_CALL, "entity" to phoneCallEntity),
-                            linkedMapOf<String, Any?>("appStateID" to APP_STATE_TURN_BY_TURN, "entity" to turnByTurnEntity),
-                            linkedMapOf<String, Any?>(
-                                "appStateID" to APP_STATE_SPEECH,
-                                "entity" to speechEntity,
-                                "speechMode" to speechMode,
-                            ),
-                        ),
-                    "resources" to resources,
+            "appStates" to
+                listOf(
+                    linkedMapOf<String, Any?>("appStateID" to APP_STATE_PHONE_CALL, "entity" to phoneCallEntity),
+                    linkedMapOf<String, Any?>("appStateID" to APP_STATE_TURN_BY_TURN, "entity" to turnByTurnEntity),
+                    linkedMapOf<String, Any?>(
+                        "appStateID" to APP_STATE_SPEECH,
+                        "entity" to speechEntity,
+                        "speechMode" to speechMode,
+                    ),
                 ),
+            "resources" to resources,
         )
     }
+
+    @Synchronized
+    fun toModesChangedCommand(includeAudioResource: Boolean = true): Map<String, Any?> =
+        linkedMapOf(
+            "type" to "modesChanged",
+            "params" to toModesParams(includeAudioResource),
+        )
+
+    /**
+     * Events 通道对车机入向 `changeModes` 的同步授权应答体（对照真机 210B/220B 事务体）：
+     * `{status: 0, params: {appStates: [...], resources: [...]}}`。
+     * 仅回空 200 OK（Content-Length: 0）会导致车机资源仲裁事务缺少业务层确认。
+     */
+    @Synchronized
+    fun toChangeModesGrantReply(includeAudioResource: Boolean = true): Map<String, Any?> =
+        linkedMapOf(
+            "status" to 0L,
+            "params" to toModesParams(includeAudioResource),
+        )
 
     @Synchronized
     fun summary(): String =
@@ -259,6 +279,69 @@ internal class AirPlayResourceState {
         const val APP_STATE_SPEECH = 1L
         const val APP_STATE_PHONE_CALL = 2L
         const val APP_STATE_TURN_BY_TURN = 3L
+
+        /**
+         * 切屏归还（BORROW→UNBORROW / TAKE→UNTAKE）时，车机可能已重建 CarPlay 解码器或 Surface，
+         * 必须重发 VideoConfig（SPS/PPS + Encrypted 标志 + 尺寸）并输出 IDR 关键帧，防止透明/无画面。
+         */
+        fun screenRecoveryAfterChangeModes(
+            wasScreenOwnedByController: Boolean,
+            nowScreenOwnedByController: Boolean,
+        ): ScreenRecoveryAction? =
+            if (!wasScreenOwnedByController && nowScreenOwnedByController) {
+                ScreenRecoveryAction(resendConfig = true, reason = "changeModes屏幕归还")
+            } else {
+                null
+            }
+
+        /**
+         * 收到车机 requestUI（从原车/360 切回或重复点入 CarPlay）时，无论原归属是否为 1/1，
+         * 统一重发 VideoConfig + IDR 关键帧促进车机解码器重建出画。
+         */
+        fun screenRecoveryAfterRequestUi(alreadyScreenOwnedByController: Boolean): ScreenRecoveryAction =
+            ScreenRecoveryAction(
+                resendConfig = true,
+                reason = if (alreadyScreenOwnedByController) "requestUI重绘" else "requestUI切回",
+            )
+
+        /** 将车机入向 changeModes.params 的关键原始字段（含 reasonStr / borrowID / 约束值）格式化为单行日志。 */
+        fun formatChangeModesRawParams(params: Map<*, *>?): String {
+            if (params == null || params.isEmpty()) return "empty"
+            val parts = ArrayList<String>()
+            val reason = params["reasonStr"]?.toString()
+            if (!reason.isNullOrEmpty()) parts += "reason=$reason"
+            val resources = (params["resources"] as? List<*>).orEmpty()
+            if (resources.isNotEmpty()) {
+                val resText =
+                    resources.mapNotNull { entry ->
+                        val map = entry as? Map<*, *> ?: return@mapNotNull null
+                        val fields = ArrayList<String>()
+                        map["resourceID"]?.let { fields += "id=$it" }
+                        map["transferType"]?.let { fields += "type=$it" }
+                        map["transferPriority"]?.let { fields += "prio=$it" }
+                        map["takeConstraint"]?.let { fields += "take=$it" }
+                        map["borrowConstraint"]?.let { fields += "borrow=$it" }
+                        map["unborrowConstraint"]?.let { fields += "unborrow=$it" }
+                        map["borrowID"]?.let { fields += "bid=$it" }
+                        "{${fields.joinToString(",")}}"
+                    }.joinToString(",")
+                if (resText.isNotEmpty()) parts += "res=[$resText]"
+            }
+            val appStates = (params["appStates"] as? List<*>).orEmpty()
+            if (appStates.isNotEmpty()) {
+                val appText =
+                    appStates.mapNotNull { entry ->
+                        val map = entry as? Map<*, *> ?: return@mapNotNull null
+                        val fields = ArrayList<String>()
+                        map["appStateID"]?.let { fields += "id=$it" }
+                        map["state"]?.let { fields += "state=$it" }
+                        map["speechMode"]?.let { fields += "speechMode=$it" }
+                        "{${fields.joinToString(",")}}"
+                    }.joinToString(",")
+                if (appText.isNotEmpty()) parts += "app=[$appText]"
+            }
+            return if (parts.isEmpty()) params.keys.joinToString(",") else parts.joinToString(" ")
+        }
 
         fun parseModesReply(responseBody: ByteArray): ModesReply {
             if (responseBody.isEmpty()) {

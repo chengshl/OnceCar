@@ -16,6 +16,7 @@ import io.github.shaonialife.cardeck.R
 import io.github.shaonialife.cardeck.SessionController
 import io.github.shaonialife.cardeck.iap2.CarPlayIdentityPrefs
 import io.github.shaonialife.cardeck.ui.DarkMessageDialog
+import io.github.shaonialife.cardeck.util.InstalledReleaseNotes
 
 /** Tab 3「诊断」：本地实时运行日志、环境自检、Shell 状态、标识轮换、版本信息与使用声明。 */
 class DiagnosticsFragment : Fragment() {
@@ -26,6 +27,7 @@ class DiagnosticsFragment : Fragment() {
     private lateinit var envCheckBadge: TextView
     private lateinit var identityEpochBadge: TextView
     private lateinit var updateVersionBadge: TextView
+    private lateinit var currentChangelogBadge: TextView
 
     override fun onCreateView(
         inflater: LayoutInflater,
@@ -46,6 +48,7 @@ class DiagnosticsFragment : Fragment() {
         envCheckBadge = view.findViewById(R.id.envCheckBadge)
         identityEpochBadge = view.findViewById(R.id.identityEpochBadge)
         updateVersionBadge = view.findViewById(R.id.updateVersionBadge)
+        currentChangelogBadge = view.findViewById(R.id.currentChangelogBadge)
 
         logText.movementMethod = ScrollingMovementMethod()
         logText.setOnTouchListener { v, event ->
@@ -89,6 +92,7 @@ class DiagnosticsFragment : Fragment() {
                 actions = listOf(DarkMessageDialog.Action("知道了", DarkMessageDialog.Emphasis.PRIMARY) {}),
             )
         }
+        view.findViewById<View>(R.id.rowCurrentChangelog).setOnClickListener { showCurrentReleaseNotesDialog() }
         view.findViewById<View>(R.id.rowDisclaimer).setOnClickListener { host()?.onDisclaimerClicked() }
 
         renderConsole(SessionController.logText())
@@ -125,6 +129,27 @@ class DiagnosticsFragment : Fragment() {
         }
         identityEpochBadge.text = "#${CarPlayIdentityPrefs.currentEpoch(ctx)}"
         updateVersionBadge.text = h.currentAppVersionSummary()
+        val versionCode =
+            runCatching { ctx.packageManager.getPackageInfo(ctx.packageName, 0).longVersionCode }
+                .getOrNull()
+        currentChangelogBadge.text = if (versionCode != null) "#$versionCode" else "查看"
+    }
+
+    private fun showCurrentReleaseNotesDialog() {
+        val act = activity ?: return
+        val pkgInfo = runCatching { act.packageManager.getPackageInfo(act.packageName, 0) }.getOrNull()
+        val versionName = pkgInfo?.versionName?.takeIf { it.isNotBlank() } ?: "?"
+        val versionCode = pkgInfo?.longVersionCode ?: 0L
+        val appLabel =
+            runCatching { act.applicationInfo.loadLabel(act.packageManager).toString() }
+                .getOrDefault("OnceCar")
+        val info = InstalledReleaseNotes.load(act)
+        DarkMessageDialog.show(
+            activity = act,
+            title = info.title.ifBlank { "当前版本更新内容" },
+            message = InstalledReleaseNotes.formatDialogMessage(appLabel, versionName, versionCode, info),
+            actions = listOf(DarkMessageDialog.Action("知道了", DarkMessageDialog.Emphasis.PRIMARY) {}),
+        )
     }
 
     private fun promptRotateCarPlayIdentity() {

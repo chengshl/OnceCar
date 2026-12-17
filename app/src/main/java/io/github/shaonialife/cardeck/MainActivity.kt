@@ -40,6 +40,7 @@ import io.github.shaonialife.cardeck.legal.DisclaimerPrefs
 import io.github.shaonialife.cardeck.legal.needsDisclaimerAtLaunch
 import io.github.shaonialife.cardeck.media.NotificationAccess
 import io.github.shaonialife.cardeck.service.CarPlayService
+import io.github.shaonialife.cardeck.session.PeerOnceCarDetector
 import io.github.shaonialife.cardeck.shizuku.CarInputClient
 import io.github.shaonialife.cardeck.shizuku.Shell
 import io.github.shaonialife.cardeck.shizuku.ShizukuGate
@@ -118,6 +119,7 @@ class MainActivity :
     private val pendingStartAfterBtPermission = AtomicBoolean(false)
     private val pendingStartAfterLocationPermission = AtomicBoolean(false)
     private val pendingStartAfterProjection = AtomicBoolean(false)
+    private val peerConflictCheckInFlight = AtomicBoolean(false)
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var snackRunnable: Runnable? = null
@@ -156,7 +158,7 @@ class MainActivity :
             log("BLUETOOTH_CONNECT 授权: $granted")
             renderActiveTabs()
             if (granted && pendingStartAfterBtPermission.compareAndSet(true, false)) {
-                ensureShizukuReady { showAudioChoiceDialog() }
+                beginConnectFlow()
             }
         }
 
@@ -165,7 +167,7 @@ class MainActivity :
             log("ACCESS_FINE_LOCATION 授权: $granted")
             renderActiveTabs()
             if (granted && pendingStartAfterLocationPermission.compareAndSet(true, false)) {
-                ensureShizukuReady { showAudioChoiceDialog() }
+                beginConnectFlow()
             }
         }
 
@@ -305,7 +307,7 @@ class MainActivity :
                         if (granted) ensureNotificationAccessAsync()
                         if (granted && pendingShizukuThenConnect) {
                             pendingShizukuThenConnect = false
-                            ensureShizukuReady { showAudioChoiceDialog() }
+                            beginConnectFlow()
                         } else if (!granted) {
                             showSnack("未获得 Shizuku 授权——连接仍不可用")
                         }
@@ -367,7 +369,7 @@ class MainActivity :
         CarInputClient.logSink = { line -> log(line) }
 
         refreshShellState(startupCheck = true)
-        log("OnceCar 已就绪（纯黑无遮罩新版界面）")
+        log("${getString(R.string.app_name)} 已就绪（pkg=$packageName，纯黑无遮罩新版界面）")
 
         if (savedInstanceState == null &&
             needsDisclaimerAtLaunch(
@@ -480,7 +482,7 @@ class MainActivity :
     private fun tickState() {
         val next =
             when {
-                SessionController.videoSender?.isRunning == true -> HeroState.CONNECTED
+                SessionController.isConnectedSession() -> HeroState.CONNECTED
                 SessionController.isSessionRunning() || SessionController.sessionStarting.get() -> HeroState.CONNECTING
                 else -> HeroState.IDLE
             }
@@ -553,6 +555,8 @@ class MainActivity :
 
     override fun currentTargetFps(): Int = SessionController.activeTargetFps
 
+    override fun isScreenPausedByCar(): Boolean = SessionController.isScreenPausedByCar()
+
     override fun currentHotspotSsid(): String = hotspotSsid
 
     override fun setHotspotSsid(ssid: String) {
@@ -578,8 +582,126 @@ class MainActivity :
     override fun onPrimaryCtaClicked() {
         when (heroState) {
             HeroState.CONNECTED -> promptDisconnect()
-            HeroState.IDLE -> ensureShizukuReady { ensureBluetoothReady { showAudioChoiceDialog() } }
+            HeroState.IDLE -> beginConnectFlow()
             HeroState.CONNECTING -> promptCancelConnecting()
+        }
+    }
+
+    private fun beginConnectFlow() {
+        ensureShizukuReady {
+            ensureBluetoothReady {
+                checkPeerConflictBeforeConnect { showAudioChoiceDialog() }
+            }
+        }
+    }
+
+    /** 连接前经 Shizuku 后台检测是否有同机其他 OnceCar 安装包正在活跃运行，防止双开互抢车机与音频权限。 */
+    private fun checkPeerConflictBeforeConnect(onProceed: () -> Unit) {
+        if (ShizukuGate.state(this) != ShizukuGate.State.READY) {
+            onProceed()
+            return
+        }
+        if (!peerConflictCheckInFlight.compareAndSet(false, true)) return
+        Bg.run("peer-conflict-check") {
+            val conflicts =
+                try {
+                    val divider = "===ONCECAR_PEER_DISPLAYS==="
+                    val res =
+                        Shell.exec(
+                            "dumpsys activity services CarPlayService; echo \"$divider\"; dumpsys display",
+                            2_500L,
+                        )
+                    if (!res.ok || res.output.isBlank()) {
+                        emptyList()
+                    } else {
+                        val parts = res.output.split(divider, limit = 2)
+                        val servicesDump = parts.getOrElse(0) { "" }
+                        val displaysDump = parts.getOrElse(1) { "" }
+                        PeerOnceCarDetector.detectConflicts(servicesDump, displaysDump, packageName)
+                    }
+                } catch (_: Exception) {
+                    emptyList()
+                } finally {
+                    peerConflictCheckInFlight.set(false)
+                }
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                if (conflicts.isEmpty()) {
+                    onProceed()
+                } else {
+                    promptPeerOnceCarConflict(conflicts, onProceed)
+                }
+            }
+        }
+    }
+
+    private fun promptPeerOnceCarConflict(
+        conflicts: List<PeerOnceCarDetector.PeerConflict>,
+        onProceed: () -> Unit,
+    ) {
+        val summary =
+            conflicts.joinToString("\n") { peer ->
+                val reasons =
+                    buildList {
+                        if (peer.activeService) add("保活服务运行中")
+                        if (peer.displays.isNotEmpty()) add("持有 ${peer.displays.size} 块虚拟屏")
+                    }.joinToString(" / ")
+                "· ${peer.displayName}（${peer.packageName}）：$reasons"
+            }
+        log("CONFLICT: 连接前检测到本机其他 OnceCar 正在运行 -> ${summary.replace('\n', ';')}")
+        DarkMessageDialog.show(
+            activity = this,
+            title = "检测到本机其他 OnceCar 正在运行",
+            message =
+                "发现以下同机版本仍在后台活动：\n$summary\n\n" +
+                    "同时运行两个 OnceCar 会互相争抢车机蓝牙、热点、虚拟屏与系统投屏音频权限，" +
+                    "导致反复断连、无声或「车机 iAP2 无响应」。建议先停止对方再继续。",
+            actions =
+                listOf(
+                    DarkMessageDialog.Action("停止对方并继续", DarkMessageDialog.Emphasis.PRIMARY) {
+                        stopPeerPackagesAndProceed(conflicts, onProceed)
+                    },
+                    DarkMessageDialog.Action("忽略并强制继续") { onProceed() },
+                    DarkMessageDialog.Action("取消") {},
+                ),
+        )
+    }
+
+    private fun stopPeerPackagesAndProceed(
+        conflicts: List<PeerOnceCarDetector.PeerConflict>,
+        onProceed: () -> Unit,
+    ) {
+        showSnack("正在停止后台冲突版本…")
+        Bg.run("stop-peer-oncecar") {
+            val stopResults =
+                conflicts.map { peer ->
+                    peer to Shell.exec("am force-stop ${peer.packageName}", 4_000L)
+                }
+            try {
+                Thread.sleep(200L)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
+            val psOutput = sh("ps -A -o PID,NAME")
+            for ((peer, stopRes) in stopResults) {
+                val pids = PeerOnceCarDetector.parseCarInputPids(psOutput, peer.packageName)
+                for (pid in pids) {
+                    Shell.exec("kill $pid", 2_000L)
+                }
+                log(
+                    "CONFLICT: 已请求停止 ${peer.packageName}（force-stop ok=${stopRes.ok}，清理残留 car_input=${pids.size} 个）",
+                )
+            }
+            try {
+                Thread.sleep(400L)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed) {
+                    onProceed()
+                }
+            }
         }
     }
 
@@ -847,7 +969,12 @@ class MainActivity :
         lines += "目标车机：${env.targetChipLabel}"
         lines += "车机热点：$ssid"
         if (heroState == HeroState.CONNECTED) {
-            lines += "视频流：缩放 ${SessionController.activeScalePercent}% · $currentFps/${SessionController.activeTargetFps} fps"
+            lines +=
+                if (SessionController.isScreenPausedByCar()) {
+                    "视频流：车机当前处于原车/360 界面（会话与音频保持在线）"
+                } else {
+                    "视频流：缩放 ${SessionController.activeScalePercent}% · $currentFps/${SessionController.activeTargetFps} fps"
+                }
             lines += "车机侧声音：${if (audioRunning) "开启" else "关闭（仅视频）"}"
             lines += "保活方式：前台服务 + CPU/WiFi 唤醒锁（无屏幕遮罩）"
         } else if (heroState == HeroState.CONNECTING) {
@@ -1675,8 +1802,14 @@ class MainActivity :
             val overlay = sh("settings get global overlay_display_devices").ifBlank { "null" }
             val wmSize = sh("wm size").replace("\n", " / ").ifBlank { "?" }
             val wmDensity = sh("wm density").replace("\n", " / ").ifBlank { "?" }
-            val carDisplays = parseCarPlayDisplays(sh("dumpsys display"))
+            val displayDump = sh("dumpsys display")
+            val carDisplays = parseCarPlayDisplays(displayDump)
+            val foreignDisplays = PeerOnceCarDetector.parseForeignDisplays(displayDump, packageName)
             val displays = carDisplays.joinToString(", ") { "${it.second}(${it.first})" }
+            val foreignText =
+                foreignDisplays.joinToString(", ") {
+                    "${it.kind}@${PeerOnceCarDetector.branchLabel(it.packageName)}(${it.displayId})"
+                }
             val text =
                 buildString {
                     appendLine("letterbox 宽高比: $letterbox  （1.05=会话调优；0.0=默认）")
@@ -1685,6 +1818,7 @@ class MainActivity :
                     appendLine("wm size: $wmSize")
                     appendLine("wm density: $wmDensity")
                     appendLine("本包虚拟屏: " + displays.trim().replace("\n", ", ").ifEmpty { "无" })
+                    appendLine("其他包虚拟屏: " + foreignText.ifEmpty { "无" })
                 }.trim()
             runOnUiThread { updateShellStateDisplay(text) }
 

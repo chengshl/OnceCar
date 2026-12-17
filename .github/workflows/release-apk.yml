@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (must match appVersionName, e.g. v1.0.0)'
+        description: 'Release tag (must match appVersionName, e.g. v1.1.0)'
         required: true
-        default: 'v1.0.0'
+        default: 'v1.1.0'
       draft:
         description: 'Create as draft release for manual review first'
         required: false
@@ -75,7 +75,7 @@ jobs:
 
       - name: Verify public source privacy & zero-log-upload guards
         run: |
-          python3 -m unittest discover -s tools/security -p 'test_public_repo_guard.py'
+          python3 -m unittest discover -s tools/security -p 'test_*.py'
           python3 tools/security/public_repo_guard.py
           python3 tools/security/public_no_log_upload.py
 
@@ -106,6 +106,26 @@ jobs:
           chmod 600 keystore.properties
 
           chmod +x gradlew
+          BUILT_AT_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          export CARDECK_INSTALLED_RELEASE_NOTES_B64="$(python3 - "$RELEASE_TAG" "$BUILT_AT_UTC" "$GITHUB_SHA" <<'PY'
+          import base64, json, sys
+          tag, built_at, sha = sys.argv[1], sys.argv[2], sys.argv[3]
+          payload = {
+              "schema": 1,
+              "title": f"OnceCar {tag} 稳态切屏与编码优化",
+              "notes": "\n".join([
+                  "• 切屏与 360 环视单流拆建重构：补齐 changeModes 授权应答、单流重建不重发会话级 RECORD 并支持 VideoConfig 延迟二次补发，解决切回透明屏与被车机踢回原车问题。",
+                  "• 初连自动拉屏与同机多装防护：修复建链期间车机短暂占屏导致未自动拉起 CarPlay 窗口及手机端误显激活中的问题，新增同机多版本冲突检测与投屏令牌即时清理。",
+                  "• 视频硬编 VBR 与静态帧调优：显式启用 VBR、放宽周期关键帧间隔至 2 秒、均衡 60fps 码率封顶并支持能力探测 QP 下限，提升长时间无线推流稳态。",
+                  "• 新增离线「当前版本更新内容」查看入口（诊断页一键弹窗展示版本、构建时间与变更说明）。",
+              ]),
+              "builtAt": built_at,
+              "sourceBranch": "main",
+              "sourceCommit": sha,
+          }
+          print(base64.b64encode(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")).decode("ascii"))
+          PY
+          )"
           ./gradlew --no-daemon --console=plain :app:testReleaseUnitTest :app:lintDebug :app:assembleRelease
 
           RAW_APK="$(find app/build/outputs/apk/release -maxdepth 1 -type f -name '*.apk' | head -n 1)"
@@ -152,6 +172,12 @@ jobs:
           # OnceCar ${RELEASE_TAG}
 
           面向未 root Android 手机的非官方无线 CarPlay 发送端应用（基于 [CarDeck](https://github.com/shaonialife/cardeck) 二次开发，MIT License）。
+
+          ## 本版更新（${RELEASE_TAG}）
+          - **切屏与 360 环视单流拆建稳态修复**：补齐 \`changeModes\` 授权应答，切屏归还时采用 \`SETUP(110)\` 单流重建（不重发会话级 \`RTSP RECORD\`），配合 \`VideoConfig\` 与 IDR 延迟二次补发，解决切回透明屏及被车机踢回原车问题。
+          - **初连自动拉屏与同机冲突防护**：修复建链音频激活期间车机短暂占屏导致未自动拉起 CarPlay 窗口、以及车机占屏暂停期间手机端误显激活中的问题；新增同机多装冲突检测与 \`MediaProjectionSlot\` 令牌即时清理。
+          - **视频编码 VBR 与 2 秒关键帧调优**：显式启用 \`BITRATE_MODE_VBR\`、周期关键帧间隔调整为 \`2s\`、优化 60fps 码率封顶并支持硬件 QP 范围探测，显著降低周期 I 帧冲击频率。
+          - **新增离线「当前版本更新内容」**：构建期自动内嵌版本说明，在「诊断」页一键查看当前安装包版本号、构建时间与更新条目。
 
           ## 主要特性
           - **无线连接与车机兼容**：蓝牙 iAP2 + Wi-Fi 热点 + AirPlay 完整链路，重点适配别克 E5（B233）协议与断连退避恢复，支持在开启 \`sing-box\`（允许绕过 VPN / Allow Bypass）环境下稳定建链。

@@ -177,6 +177,7 @@ interface PhoneUiHost {
     fun currentScalePercent(): Int
     fun currentActualFps(): Long
     fun currentTargetFps(): Int
+    fun isScreenPausedByCar(): Boolean = false
     fun currentHotspotSsid(): String
     fun setHotspotSsid(ssid: String)
     fun currentPendingResidualCount(): Int

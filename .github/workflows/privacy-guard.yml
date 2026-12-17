@@ -15,8 +15,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Test repository privacy guard
-        run: python3 -m unittest discover -s tools/security -p 'test_public_repo_guard.py'
+      - name: Test repository security guards
+        run: |
+          python3 -m unittest discover -s tools/security -p 'test_*.py'
       - name: Check tracked files for private infrastructure and secrets
         run: python3 tools/security/public_repo_guard.py
       - name: Check public source tree has no log upload implementation

@@ -194,6 +194,18 @@ class AirPlayClient(
     @Volatile
     var onVideoKeyFrameRequested: ((resendConfig: Boolean, reason: String) -> Unit)? = null
 
+    /** 主屏 changeModes 已同步回传授权应答后的异步生命周期通知（禁止阻塞 event-reader）。 */
+    @Volatile
+    var onScreenChangeModesApplied: ((wasScreenPhone: Boolean, nowScreenPhone: Boolean, summary: String) -> Unit)? = null
+
+    /** 收到车机 requestUI 后的异步生命周期通知（禁止阻塞 event-reader）。 */
+    @Volatile
+    var onScreenRequestUi: (() -> Unit)? = null
+
+    /** 最近一次成功 SETUP 的主屏流 streamConnectionID，供单流 TEARDOWN(type=110) 携带。 */
+    @Volatile
+    private var activeScreenConnectionId: Long? = null
+
     internal data class NowPlayingPayload(
         val title: String?,
         val artist: String?,
@@ -211,6 +223,18 @@ class AirPlayClient(
     fun isBuickB233(): Boolean = isBuickE5Receiver()
 
     fun isAudioTakenByCar(): Boolean = resourceState.isAudioTakenByCar()
+
+    fun isScreenOwnedByController(): Boolean = resourceState.isScreenOwnedByController()
+
+    fun isControlSessionAlive(): Boolean = !cancelled && socket?.let { it.isConnected && !it.isClosed } == true
+
+    fun claimScreenFromRequestUi(): Boolean = resourceState.requestPhoneScreen(forceFromBorrow = true)
+
+    fun claimScreenIfNotBorrowed(): Boolean = resourceState.requestPhoneScreen(forceFromBorrow = false)
+
+    fun republishModes(reason: String): Boolean = sendModesChanged(reason)
+
+    fun resourceSummary(): String = resourceState.summary()
 
     /**
      * 更新并推送当前媒体信息到 Wi-Fi 虚拟 iAP2（0x5001 NowPlayingUpdate + File Transfer 专辑图）。
@@ -625,6 +649,7 @@ class AirPlayClient(
             return false
         }
         val stream = linkedMapOf<String, Any?>("type" to SCREEN_STREAM_TYPE)
+        activeScreenConnectionId?.let { stream["streamConnectionID"] = it }
         if (!displayUuid.isNullOrBlank()) stream["uuid"] = displayUuid
         val body = BinaryPlist.encode(linkedMapOf("streams" to listOf(stream)))
         return try {
@@ -644,11 +669,60 @@ class AirPlayClient(
         }
     }
 
+    /**
+     * 标准 CarPlay 主屏单流 TEARDOWN（`type=110` + `streamConnectionID` + `uuid`）。
+     *
+     * 车机接管/借用屏幕（`TAKE`/`BORROW`）时只拆屏幕流、保留 RTSP 控制/Events/iAP2/音频，
+     * 切回时仅重建 `SETUP(110)` 并直连推流（不重发会话级 `RECORD`），确保车机侧新建的 `SurfaceView`/解码器正确绑定出画。
+     */
+    fun teardownScreenStream(
+        displayUuid: String?,
+        connectionId: Long? = activeScreenConnectionId,
+    ): Boolean {
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+            log("AIRPLAY: 主屏单流 TEARDOWN 跳过（主线程禁止阻塞）")
+            return false
+        }
+        val active = socket
+        if (active?.isConnected != true || active.isClosed) {
+            log("AIRPLAY: 主屏单流 TEARDOWN 跳过（控制通道已关闭）")
+            return false
+        }
+        val stream = linkedMapOf<String, Any?>("type" to SCREEN_STREAM_TYPE)
+        if (connectionId != null) stream["streamConnectionID"] = connectionId
+        if (!displayUuid.isNullOrBlank()) stream["uuid"] = displayUuid
+        val body = BinaryPlist.encode(linkedMapOf("streams" to listOf(stream)))
+        return try {
+            val (status, _) =
+                request(
+                    "TEARDOWN",
+                    "/",
+                    body,
+                    timeoutMillis = 1_500,
+                    contentType = "application/x-apple-binary-plist",
+                )
+            val ok = status.startsWith("RTSP/1.0 200") || status.startsWith("HTTP/1.1 200")
+            if (activeScreenConnectionId == connectionId) activeScreenConnectionId = null
+            log(
+                "AIRPLAY: 主屏单流 TEARDOWN connId=$connectionId " +
+                    "uuidPresent=${!displayUuid.isNullOrBlank()} -> [$status] ok=$ok",
+            )
+            ok
+        } catch (error: IOException) {
+            if (activeScreenConnectionId == connectionId) activeScreenConnectionId = null
+            log("AIRPLAY: 主屏单流 TEARDOWN 失败/超时 connId=$connectionId - ${error.message}")
+            false
+        }
+    }
+
     fun close() {
         // T38: stop all transports of THIS session, not only RTSP. The old version left
         // event TCP + NTP timing UDP alive after the video stream had already ended.
         backgroundGeneration++
+        activeScreenConnectionId = null
         onFeedbackStreams = null
+        onScreenChangeModesApplied = null
+        onScreenRequestUi = null
         closeReverseAudioControlPort()
         runCatching { socket?.close() }
         socket = null
@@ -794,18 +868,53 @@ class AirPlayClient(
         socket: Socket,
         cipher: ControlCipher?,
         cseq: String?,
+        body: ByteArray = ByteArray(0),
+        contentType: String? = null,
     ) {
         synchronized(eventCommandLock) {
             if (eventCommandSocket !== socket) return
-            val head =
-                "RTSP/1.0 200 OK\r\nContent-Length: 0\r\n" +
-                    (cseq?.let { "CSeq: $it\r\n" } ?: "") + "\r\n"
-            val plaintext = head.toByteArray(Charsets.US_ASCII)
+            val plaintext = buildEventResponseBytes(cseq, body, contentType)
             socket.getOutputStream().apply {
                 write(cipher?.encrypt(plaintext) ?: plaintext)
                 flush()
             }
         }
+    }
+
+    private class AppliedChangeModes(
+        val wasScreenPhone: Boolean,
+        val nowScreenPhone: Boolean,
+        val detail: String,
+        val replyBody: ByteArray,
+    )
+
+    private fun applyInboundChangeModesForReply(command: Map<*, *>): AppliedChangeModes {
+        val wasScreenPhone = resourceState.isScreenOwnedByController()
+        val params = command["params"] as? Map<*, *>
+        val detail = resourceState.applyCarChangeModes(params)
+        val nowScreenPhone = resourceState.isScreenOwnedByController()
+        val rawParams = AirPlayResourceState.formatChangeModesRawParams(params)
+        val replyBody = BinaryPlist.encode(resourceState.toChangeModesGrantReply(includeAudioResourceInModes))
+        log("EVENT: 车机请求 changeModes $detail reply=${replyBody.size}B raw=[$rawParams]")
+        return AppliedChangeModes(
+            wasScreenPhone = wasScreenPhone,
+            nowScreenPhone = nowScreenPhone,
+            detail = detail,
+            replyBody = replyBody,
+        )
+    }
+
+    private fun dispatchPostChangeModes(applied: AppliedChangeModes): Boolean {
+        val lifecycleHandler = onScreenChangeModesApplied
+        if (lifecycleHandler != null) {
+            lifecycleHandler.invoke(applied.wasScreenPhone, applied.nowScreenPhone, applied.detail)
+            return true
+        }
+        val ok = sendModesChanged(reason = "响应changeModes")
+        AirPlayResourceState.screenRecoveryAfterChangeModes(applied.wasScreenPhone, applied.nowScreenPhone)?.let { action ->
+            onVideoKeyFrameRequested?.invoke(action.resendConfig, action.reason)
+        }
+        return ok
     }
 
     fun assertModes(claimAudio: Boolean = true): Boolean {
@@ -818,29 +927,23 @@ class AirPlayClient(
     }
 
     fun handleChangeModes(command: Map<*, *>): Boolean {
-        val wasScreenPhone = resourceState.isScreenOwnedByController()
-        val params = command["params"] as? Map<*, *>
-        val detail = resourceState.applyCarChangeModes(params)
-        val nowScreenPhone = resourceState.isScreenOwnedByController()
-        log("EVENT: 车机请求 changeModes $detail")
-        val ok = sendModesChanged(reason = "响应changeModes")
-        if (!wasScreenPhone && nowScreenPhone) {
-            onVideoKeyFrameRequested?.invoke(false, "changeModes屏幕归还")
-        }
-        return ok
+        val applied = applyInboundChangeModesForReply(command)
+        return dispatchPostChangeModes(applied)
     }
 
     fun handleRequestUi(command: Map<*, *>): Boolean {
+        val lifecycleHandler = onScreenRequestUi
+        if (lifecycleHandler != null) {
+            lifecycleHandler.invoke()
+            return true
+        }
         val alreadyPhoneScreen = resourceState.isScreenOwnedByController()
         // 车机主动发来 requestUI（点击 CarPlay 或 360 退出后请求恢复）时，即使处于 2/1 借用态也恢复为 1/1
         val claimed = resourceState.requestPhoneScreen(forceFromBorrow = true)
         log("EVENT: 车机请求 requestUI claimedScreen=$claimed alreadyScreen=$alreadyPhoneScreen state=${resourceState.summary()}")
         val ok = sendModesChanged(reason = "响应requestUI")
-        // 若 screen 本已是 1/1 却再次收到 requestUI（例如从带弹出层的车机界面点进 CarPlay），补发 VideoConfig + IDR 促进解码器重绘
-        onVideoKeyFrameRequested?.invoke(
-            alreadyPhoneScreen,
-            if (alreadyPhoneScreen) "requestUI重绘" else "requestUI切回",
-        )
+        val action = AirPlayResourceState.screenRecoveryAfterRequestUi(alreadyPhoneScreen)
+        onVideoKeyFrameRequested?.invoke(action.resendConfig, action.reason)
         return ok
     }
 
@@ -2202,6 +2305,29 @@ class AirPlayClient(
             params.firstOrNull { it.id == 1 && it.value.isNotEmpty() }?.value
                 ?: params.lastOrNull { it.id != 0 && it.value.size in 1..8 }?.value
                 ?: params.lastOrNull { it.value.size in 1..8 }?.value
+
+        /**
+         * 构造 Events 反向通道的 RTSP 200 OK 应答字节。
+         * 当 [body] 非空时（例如 `changeModes` 的 `{status:0, params:...}` bplist 授权体）
+         * 附带 `Content-Type` 与真实 `Content-Length` 并紧接正文。
+         */
+        internal fun buildEventResponseBytes(
+            cseq: String?,
+            body: ByteArray = ByteArray(0),
+            contentType: String? = null,
+        ): ByteArray {
+            val head =
+                buildString {
+                    append("RTSP/1.0 200 OK\r\n")
+                    if (body.isNotEmpty() && !contentType.isNullOrBlank()) {
+                        append("Content-Type: $contentType\r\n")
+                    }
+                    append("Content-Length: ${body.size}\r\n")
+                    if (cseq != null) append("CSeq: $cseq\r\n")
+                    append("\r\n")
+                }.toByteArray(Charsets.US_ASCII)
+            return if (body.isEmpty()) head else head + body
+        }
     }
 
     /**
@@ -2567,6 +2693,7 @@ class AirPlayClient(
                 val (key, iv) = AirPlayStreamKeys.aesStreamKeys(AirPlayStreamKeys.ZERO_SESSION_KEY, connectionId)
                 StreamFrameCipher.AesCtr(key, iv)
             }
+        activeScreenConnectionId = connectionId
         log(
             "AIRPLAY: ✓ 主屏流协商成功 dataPort=$dataPort connId=$connectionId " +
                 "加密=${if (cipher is StreamFrameCipher.ChaCha) "ChaCha20" else "AES-128-CTR（未配对会话）"}",
@@ -2691,11 +2818,10 @@ class AirPlayClient(
                             val tokens = firstLine.split(" ")
                             val isRequest = tokens.size >= 2 && tokens[1].startsWith("/")
                             if (!isRequest) continue
-                            // 车机请求：立即回 200（echo 请求 CSeq）；/command 走分发，其余节流留痕
                             val cseq = CSEQ_REGEX.find(message.head)?.groupValues?.get(1)
                             if (eventCommandSocket !== socket || generation != backgroundGeneration) break
-                            respondEventRequest(socket, cipher, cseq)
                             if (!firstLine.contains("/command")) {
+                                respondEventRequest(socket, cipher, cseq)
                                 unknownEventRequests++
                                 if (unknownEventRequests <= 10) {
                                     log("EVENT: 未知请求 [$firstLine] body=${message.body.size}B")
@@ -2711,9 +2837,30 @@ class AirPlayClient(
                                     null
                                 }
                             if (command == null) {
+                                respondEventRequest(socket, cipher, cseq)
                                 log("EVENT: 命令 plist 解析失败 [$firstLine] body=${message.body.size}B prefix=" + message.body.take(32).joinToString(" ") { "%02x".format(it) })
                                 continue
                             }
+                            if (command["type"] == "changeModes") {
+                                // changeModes 须在同一事件事务内返回含 {status:0, params:...} 的 bplist 授权体
+                                val applied = applyInboundChangeModesForReply(command)
+                                respondEventRequest(
+                                    socket,
+                                    cipher,
+                                    cseq,
+                                    body = applied.replyBody,
+                                    contentType = "application/x-apple-binary-plist",
+                                )
+                                try {
+                                    if (eventCommandSocket === socket && generation == backgroundGeneration) {
+                                        dispatchPostChangeModes(applied)
+                                    }
+                                } catch (error: Exception) {
+                                    log("EVENT: changeModes 后续处理异常 - ${error.message}")
+                                }
+                                continue
+                            }
+                            respondEventRequest(socket, cipher, cseq)
                             try {
                                 if (eventCommandSocket === socket && generation == backgroundGeneration) onCommand(command)
                             } catch (error: Exception) {

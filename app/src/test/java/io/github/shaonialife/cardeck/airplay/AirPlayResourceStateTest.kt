@@ -6,6 +6,7 @@ import io.github.shaonialife.cardeck.input.ConsumerKeys
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -150,5 +151,118 @@ class AirPlayResourceStateTest {
         assertEquals(listOf(KeyEvent.KEYCODE_MEDIA_NEXT), nextUsages.map(ConsumerKeys::keyCodeFor))
         assertEquals(listOf(KeyEvent.KEYCODE_MEDIA_PREVIOUS), prevUsages.map(ConsumerKeys::keyCodeFor))
         assertTrue(releaseUsages.isEmpty())
+    }
+
+    @Test
+    fun screenRecoveryAlwaysResendsVideoConfigOnReturnAndRequestUi() {
+        // BORROW/TAKE 后归还屏幕（false -> true）必须重发 VideoConfig + IDR
+        val returned =
+            AirPlayResourceState.screenRecoveryAfterChangeModes(
+                wasScreenOwnedByController = false,
+                nowScreenOwnedByController = true,
+            )
+        assertNotNull(returned)
+        assertTrue(returned!!.resendConfig)
+        assertEquals("changeModes屏幕归还", returned.reason)
+
+        // 车机借走/拿走或维持原状不触发恢复
+        assertNull(
+            AirPlayResourceState.screenRecoveryAfterChangeModes(
+                wasScreenOwnedByController = true,
+                nowScreenOwnedByController = false,
+            ),
+        )
+        assertNull(
+            AirPlayResourceState.screenRecoveryAfterChangeModes(
+                wasScreenOwnedByController = true,
+                nowScreenOwnedByController = true,
+            ),
+        )
+        assertNull(
+            AirPlayResourceState.screenRecoveryAfterChangeModes(
+                wasScreenOwnedByController = false,
+                nowScreenOwnedByController = false,
+            ),
+        )
+
+        // 收到车机 requestUI 时无论原归属是 2/2、2/1 还是 1/1，一律重发 VideoConfig
+        val switchBack = AirPlayResourceState.screenRecoveryAfterRequestUi(alreadyScreenOwnedByController = false)
+        assertTrue(switchBack.resendConfig)
+        assertEquals("requestUI切回", switchBack.reason)
+
+        val redraw = AirPlayResourceState.screenRecoveryAfterRequestUi(alreadyScreenOwnedByController = true)
+        assertTrue(redraw.resendConfig)
+        assertEquals("requestUI重绘", redraw.reason)
+    }
+
+    @Test
+    fun changeModesGrantReplyMatchesNativeStructureAndEventResponseFraming() {
+        val state = AirPlayResourceState()
+        state.claimAudio()
+        state.requestPhoneScreen()
+
+        // 车机 TAKE 主屏（原车双层界面）：事件应答体须携带 status=0 与更新后的 screen=2/2、audio=1/1
+        state.applyCarChangeModes(
+            mapOf(
+                "reasonStr" to "User initiated",
+                "resources" to
+                    listOf(
+                        mapOf(
+                            "resourceID" to 1L,
+                            "transferType" to 1L,
+                            "transferPriority" to 500L,
+                            "takeConstraint" to 500L,
+                        ),
+                    ),
+            ),
+        )
+        val takeReplyBytes = BinaryPlist.encode(state.toChangeModesGrantReply(includeAudioResource = true))
+        val parsedTake = AirPlayResourceState.parseModesReply(takeReplyBytes)
+        assertTrue(parsedTake.accepted)
+        assertEquals(0L, parsedTake.status)
+        assertEquals("r1=2/2,r2=1/1", parsedTake.resourcesSummary)
+
+        // 验证 Events 200 响应帧头包含 Content-Type、真实 Content-Length 与 CSeq，并紧跟完整 bplist 正文
+        val framed =
+            AirPlayClient.buildEventResponseBytes(
+                cseq = "17",
+                body = takeReplyBytes,
+                contentType = "application/x-apple-binary-plist",
+            )
+        val rawText = String(framed, Charsets.ISO_8859_1)
+        val sep = rawText.indexOf("\r\n\r\n")
+        assertTrue(sep > 0)
+        val head = rawText.substring(0, sep)
+        assertTrue(head.startsWith("RTSP/1.0 200 OK\r\n"))
+        assertTrue(head.contains("Content-Type: application/x-apple-binary-plist\r\n"))
+        assertTrue(head.contains("Content-Length: ${takeReplyBytes.size}\r\n"))
+        assertTrue(head.contains("CSeq: 17"))
+        val bodySlice = framed.copyOfRange(sep + 4, framed.size)
+        assertEquals(takeReplyBytes.size, bodySlice.size)
+        assertEquals("r1=2/2,r2=1/1", AirPlayResourceState.parseModesReply(bodySlice).resourcesSummary)
+
+        // 空体事件应答（hidSendReport / requestUI）不写 Content-Type 且 Content-Length 为 0
+        val emptyHead = String(AirPlayClient.buildEventResponseBytes(cseq = "18"), Charsets.US_ASCII)
+        assertEquals("RTSP/1.0 200 OK\r\nContent-Length: 0\r\nCSeq: 18\r\n\r\n", emptyHead)
+
+        // 原始参数日志摘要覆盖 reasonStr / borrowID / 约束值
+        val rawSummary =
+            AirPlayResourceState.formatChangeModesRawParams(
+                mapOf(
+                    "reasonStr" to "Camera360",
+                    "resources" to
+                        listOf(
+                            mapOf(
+                                "resourceID" to 1L,
+                                "transferType" to 3L,
+                                "borrowID" to "RVC",
+                                "unborrowConstraint" to 1000L,
+                            ),
+                        ),
+                ),
+            )
+        assertTrue(rawSummary.contains("reason=Camera360"))
+        assertTrue(rawSummary.contains("bid=RVC"))
+        assertTrue(rawSummary.contains("unborrow=1000"))
     }
 }

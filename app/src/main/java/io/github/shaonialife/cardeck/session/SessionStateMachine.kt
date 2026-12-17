@@ -377,6 +377,8 @@ internal class SessionStateMachine {
                 is SessionEvent.StreamStarted -> {
                     if (prev is SessionPhase.Pairing && prev.attemptId == event.attemptId) {
                         effects += SessionEffect.SyncBtSessionGate(true)
+                        // 进入推流态立即清掉建链阶段提示，避免车机切屏暂停视频流时手机端残留「激活 CarPlay 会话（RECORD）…」
+                        effects += SessionEffect.SetPhaseHint(null)
                         SessionPhase.Streaming(
                             epoch = prev.epoch,
                             attemptId = prev.attemptId,

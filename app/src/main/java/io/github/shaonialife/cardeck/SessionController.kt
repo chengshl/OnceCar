@@ -15,6 +15,7 @@ import io.github.shaonialife.cardeck.capture.HiddenDisplaySource
 import io.github.shaonialife.cardeck.gateway.CriticalEventTrail
 import io.github.shaonialife.cardeck.iap2.Iap2SenderSession
 import io.github.shaonialife.cardeck.launcher.settings.AppOrientationCompat
+import io.github.shaonialife.cardeck.net.CarPlayCtrlAdvertiser
 import io.github.shaonialife.cardeck.service.CarPlayService
 import io.github.shaonialife.cardeck.session.AirPlayEventDispatcher
 import io.github.shaonialife.cardeck.session.AirPlaySessionRunner
@@ -88,6 +89,10 @@ object SessionController {
 
     @Volatile
     var phaseHint: String? = null
+
+    /** 单次连接周期内只弹一次同机双开冲突提示，避免重复打断操作。 */
+    @Volatile
+    private var localConflictAlertedInSession: Boolean = false
 
     var lastWifiPsk: String?
         get() = wifiCoordinator?.lastWifiPsk
@@ -219,6 +224,15 @@ object SessionController {
             bluetoothServer?.isRunning == true ||
             bluetoothClient?.isRunning == true
 
+    /**
+     * 当前是否已进入活跃 CarPlay 会话态（含车机临时占屏/原车界面期间主屏流暂停但控制与音频在线的状态）。
+     */
+    fun isConnectedSession(): Boolean =
+        stateMachine.isStreaming() || videoSender?.isRunning == true
+
+    fun isScreenPausedByCar(): Boolean =
+        airPlayRunner?.isScreenPausedByCar() == true
+
     fun startConnection(context: Context) {
         ensure(context)
         CriticalEventTrail.mark(context, "CONNECTION_REQUESTED")
@@ -269,6 +283,7 @@ object SessionController {
                     context = context,
                     log = ::appendLog,
                     onWifiLost = { ssid -> dispatch(SessionEvent.WifiLost(ssid)) },
+                    onLocalPeerConflict = { conflict -> onLocalPeerConflict(conflict) },
                 )
             wifiCoordinator = coordinator
             val runner =
@@ -348,6 +363,7 @@ object SessionController {
 
             is SessionEffect.StartTransports -> {
                 if (ctx == null) return
+                localConflictAlertedInSession = false
                 when (ShizukuGate.state(ctx)) {
                     ShizukuGate.State.READY -> appendLog("SHIZUKU: 就绪（触摸注入可用）")
                     ShizukuGate.State.UNAUTHORIZED -> {
@@ -376,6 +392,7 @@ object SessionController {
             }
 
             is SessionEffect.StopAllTransports -> {
+                localConflictAlertedInSession = false
                 val hadProjection = CarPlayService.mediaProjection != null
                 airPlayRunner?.retire(expectedAttemptId = null, attemptTeardown = false)
                 detachActiveBtSessions()
@@ -449,8 +466,8 @@ object SessionController {
             }
 
             is SessionEffect.RetireBuickRfcommHandover -> {
-                if (stateMachine.isAttemptActive(effect.attemptId) && videoSender?.isRunning == true) {
-                    appendLog("BT-C T44: Buick Wi-Fi virtual iAP2 authenticated and video active; retiring original RFCOMM (AirPlay remains open)")
+                if (stateMachine.isAttemptActive(effect.attemptId) && isConnectedSession()) {
+                    appendLog("BT-C T44: Buick Wi-Fi virtual iAP2 authenticated and session active; retiring original RFCOMM (AirPlay remains open)")
                     detachActiveBtSessions()
                 } else {
                     appendLog("BT-C T44: handover skipped (session retired/not streaming)")
@@ -487,15 +504,15 @@ object SessionController {
             }
 
             Iap2BluetoothClient.HeadUnitAlertKind.SILENT_HANDSHAKE_TIMEOUT -> {
-                hint = "车机「$deviceName」连续 $consecutiveCount 次 iAP2 无响应，请重启中控或检查其他 CarPlay 设备"
+                hint = "车机「$deviceName」连续 $consecutiveCount 次 iAP2 无响应，请检查本机是否双开 OnceCar 或重启中控"
                 title = "车机 iAP2 无响应"
                 message =
                     "车机「$deviceName」已连上蓝牙通道，但连续 $consecutiveCount 次在 iAP2 握手阶段 0 字节无响应。" +
                         "应用已拉长重试间隔（30s / 60s / 120s）。\n\n" +
                         "常见原因：\n" +
-                        "1. 车内已有其他手机（如 iPhone）正在连接 CarPlay；\n" +
+                        "1. 本机同时运行了另一个 OnceCar 版本（如正式版与 E5 测试版），或车内其他手机正在连接 CarPlay；\n" +
                         "2. 车机仅浅休眠未重启，CarPlay 后台进程处于僵死态。\n\n" +
-                        "请先断开其他 CarPlay 设备，或长按方向盘挂断键 10–15 秒重启车机中控后再试。"
+                        "请先关闭本机其他 OnceCar 或断开其他 CarPlay 设备；若仍无响应，长按方向盘挂断键 10–15 秒重启车机中控后再试。"
             }
         }
         phaseHint = hint
@@ -507,6 +524,41 @@ object SessionController {
             sink(
                 DialogSpec(
                     title = title,
+                    message = message,
+                    positive = "我知道了",
+                    negative = "停止连接",
+                    openWifiSettingsOnNegative = false,
+                ),
+            ) { choice ->
+                if (choice == false) {
+                    cancelConnecting(ctx)
+                }
+            }
+        }
+    }
+
+    /** 运行中经 mDNS 检测到同机另一 OnceCar 正在广播 `sender` 时立即告警，提醒停止其中一个避免互抢断连。 */
+    private fun onLocalPeerConflict(conflict: CarPlayCtrlAdvertiser.LocalConflict) {
+        if (stateMachine.phase is SessionPhase.Idle) return
+        if (localConflictAlertedInSession) return
+        localConflictAlertedInSession = true
+        val hint = "检测到本机另一个 OnceCar 正在运行（端口 :${conflict.peerPort}），请先停止其中一个"
+        phaseHint = hint
+        appendLog("CONFLICT ALERT: $hint（本实例 mDNS=${conflict.registeredName} :${conflict.ownPort}）")
+        uiHintSink?.invoke(hint)
+        val ctx = appContext ?: return
+        val hostDesc = conflict.peerHost?.let { "$it:${conflict.peerPort}" } ?: ":${conflict.peerPort}"
+        val message =
+            "检测到本机后台已有另一个 OnceCar 版本正在广播 CarPlay 控制服务（$hostDesc），" +
+                "当前应用被迫改名为「${conflict.registeredName}」。\n\n" +
+                "同时运行两个 OnceCar（例如正式版与 E5 测试版）会互相争抢车机蓝牙、热点、" +
+                "虚拟屏和系统投屏音频权限，导致反复断连、无声或「车机 iAP2 无响应」。\n\n" +
+                "建议先停止当前连接，并在多任务中关闭不需要的那个版本后再重新连接。"
+        Handler(Looper.getMainLooper()).post {
+            val sink = dialogSink ?: return@post
+            sink(
+                DialogSpec(
+                    title = "检测到本机双开冲突",
                     message = message,
                     positive = "我知道了",
                     negative = "停止连接",

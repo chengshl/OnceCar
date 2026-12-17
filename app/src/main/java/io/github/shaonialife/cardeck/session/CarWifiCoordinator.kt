@@ -30,6 +30,7 @@ internal class CarWifiCoordinator(
     private val context: Context,
     private val log: (String) -> Unit,
     private val onWifiLost: (String) -> Unit,
+    private val onLocalPeerConflict: ((CarPlayCtrlAdvertiser.LocalConflict) -> Unit)? = null,
 ) {
     private val wifiBindLock = Any()
 
@@ -55,7 +56,12 @@ internal class CarWifiCoordinator(
             }
         }
 
-    private val ctrlAdvertiser = CarPlayCtrlAdvertiser(context) { line -> log(line) }
+    private val ctrlAdvertiser =
+        CarPlayCtrlAdvertiser(
+            context = context,
+            onLocalConflict = onLocalPeerConflict,
+            log = { line -> log(line) },
+        )
 
     private val endpointBrowser =
         CarPlayServiceBrowser(

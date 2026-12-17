@@ -8,6 +8,7 @@ import android.os.Build
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.os.SystemClock
+import io.github.shaonialife.cardeck.session.PeerOnceCarDetector
 import io.github.shaonialife.cardeck.util.Bg
 import io.github.shaonialife.cardeck.util.DeviceIdentity
 import java.io.BufferedInputStream
@@ -30,8 +31,16 @@ import java.net.Socket
  */
 class CarPlayCtrlAdvertiser(
     private val context: Context,
+    private val onLocalConflict: ((LocalConflict) -> Unit)? = null,
     private val log: (String) -> Unit,
 ) {
+    /** 同机其他 OnceCar 安装包正在广播 `_carplay-ctrl._tcp` 导致的 mDNS 冲突事实。 */
+    data class LocalConflict(
+        val registeredName: String,
+        val peerPort: Int,
+        val ownPort: Int,
+        val peerHost: String?,
+    )
     companion object {
         const val SERVICE_TYPE = "_carplay-ctrl._tcp"
         // Buick-Test/Audi MMI 3315 regression contract: these on-wire values are not branding.
@@ -88,6 +97,16 @@ class CarPlayCtrlAdvertiser(
 
     /** 本次注册时进程所处的网络（用于判断「绑定后是否需要重注册」）。 */
     private var registeredNetwork: android.net.Network? = null
+
+    /** 本进程近期监听过的本地端口（防止自身重注册的旧 mDNS 缓存被误判成其他安装包冲突）。 */
+    private val ownRecentPorts = LinkedHashSet<Int>()
+
+    /** Android NSD 是否因同名冲突将本次注册改名为 `sender (2)`。 */
+    @Volatile
+    private var registeredAsDuplicate: Boolean = false
+
+    @Volatile
+    private var registeredActualName: String = SERVICE_NAME
 
     /**
      * T43: prefer the Wi-Fi Network explicitly bound for this car session.
@@ -206,6 +225,14 @@ class CarPlayCtrlAdvertiser(
                     createdNewSocket = true
                     ServerSocket(0).also { serverSocket = it }
                 }
+            synchronized(ownRecentPorts) {
+                ownRecentPorts.add(socket.localPort)
+                while (ownRecentPorts.size > 16) {
+                    ownRecentPorts.iterator().let { it.next(); it.remove() }
+                }
+            }
+            registeredAsDuplicate = false
+            registeredActualName = SERVICE_NAME
             // T30: enable local Wi-Fi multicast reception during NSD diagnosis.
             // This does not prove outbound mDNS delivery or car discovery.
             if (multicastLock?.isHeld != true) {
@@ -353,12 +380,21 @@ class CarPlayCtrlAdvertiser(
         try {
             Thread.sleep(2_500)
             if (!registered || serverSocket !== ownerSocket || registrationGeneration != expectedGeneration) return
+            var duplicateSeenInDiscovery = false
             val listener = object : NsdManager.DiscoveryListener {
                 override fun onDiscoveryStarted(serviceType: String) {
                     log("$TAG T12: NSD discovery started type=$serviceType wifi=$wifi (local observation only)")
                 }
                 override fun onServiceFound(service: NsdServiceInfo) {
                     log("$TAG T12: NSD FOUND name=${service.serviceName} type=${service.serviceType} port=${service.port} network=${if (Build.VERSION.SDK_INT >= 33) service.network else "(API<33)"} (NOT proof of car discovery)")
+                    val foundName = service.serviceName ?: ""
+                    if (PeerOnceCarDetector.isDuplicateServiceName(foundName, SERVICE_NAME)) {
+                        duplicateSeenInDiscovery = true
+                        if (!registeredAsDuplicate) {
+                            registeredAsDuplicate = true
+                            registeredActualName = foundName
+                        }
+                    }
                     // Discovery port=0 is often unresolved; check the local SRV/TXT record.
                     if (service.serviceName == SERVICE_NAME && !diagnosticResolveStarted) {
                         diagnosticResolveStarted = true
@@ -367,8 +403,40 @@ class CarPlayCtrlAdvertiser(
                                 override fun onServiceResolved(resolved: NsdServiceInfo) {
                                     val txtId = resolved.attributes["id"]?.toString(Charsets.UTF_8) ?: "(missing)"
                                     val txtVersion = resolved.attributes["srcvers"]?.toString(Charsets.UTF_8) ?: "(missing)"
-                                    log("$TAG T13: NSD RESOLVED host=${resolved.host?.hostAddress ?: "(none)"} port=${resolved.port} id=$txtId srcvers=$txtVersion network=${if (Build.VERSION.SDK_INT >= 33) resolved.network else "(API<33)"} (local-only)")
+                                    val resolvedHost = resolved.host?.hostAddress
+                                    log("$TAG T13: NSD RESOLVED host=${resolvedHost ?: "(none)"} port=${resolved.port} id=$txtId srcvers=$txtVersion network=${if (Build.VERSION.SDK_INT >= 33) resolved.network else "(API<33)"} (local-only)")
                                     if (resolved.port != ownerSocket.localPort) log("$TAG T13: WARNING port mismatch resolved=${resolved.port} listener=${ownerSocket.localPort}")
+                                    val ownPortsSnapshot = synchronized(ownRecentPorts) { ownRecentPorts.toSet() }
+                                    val ownRealMac = registeredWithMac?.takeUnless { it == DeviceIdentity.PLACEHOLDER_MAC }
+                                    val localConflict =
+                                        PeerOnceCarDetector.isLocalMdnsPeerConflict(
+                                            registeredAsDuplicate = registeredAsDuplicate || duplicateSeenInDiscovery,
+                                            resolvedServiceName = resolved.serviceName ?: "",
+                                            resolvedHost = resolvedHost,
+                                            resolvedPort = resolved.port,
+                                            ownCurrentPort = ownerSocket.localPort,
+                                            ownRecentPorts = ownPortsSnapshot,
+                                            resolvedMac = txtId.takeUnless { it == "(missing)" },
+                                            ownRealMac = ownRealMac,
+                                            localIpv4s = localPhysicalWifiIpv4s(),
+                                            expectedBaseName = SERVICE_NAME,
+                                        )
+                                    if (localConflict) {
+                                        val actualName = registeredActualName
+                                        log(
+                                            "CONFLICT: 检测到同机其他 OnceCar 实例正在广播 $SERVICE_TYPE" +
+                                                "（本实例被重命名为 $actualName，对方监听 ${resolvedHost ?: "?"}:${resolved.port}，" +
+                                                "本机监听 :${ownerSocket.localPort}）",
+                                        )
+                                        onLocalConflict?.invoke(
+                                            LocalConflict(
+                                                registeredName = actualName,
+                                                peerPort = resolved.port,
+                                                ownPort = ownerSocket.localPort,
+                                                peerHost = resolvedHost,
+                                            ),
+                                        )
+                                    }
                                 }
                                 override fun onResolveFailed(failed: NsdServiceInfo, errorCode: Int) {
                                     log("$TAG T13: NSD RESOLVE FAILED code=$errorCode (local-only)")
@@ -606,12 +674,30 @@ class CarPlayCtrlAdvertiser(
         }
     }
 
+    /** 收集本机全部物理 Wi-Fi 接口上的 IPv4 地址，用于确认冲突 `sender` 是否就在同一台手机上。 */
+    private fun localPhysicalWifiIpv4s(): Set<String> =
+        runCatching {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            buildSet {
+                for (network in cm.allNetworks) {
+                    if (!CarPlayNetworkSockets.isPhysicalWifi(cm, network)) continue
+                    val props = cm.getLinkProperties(network) ?: continue
+                    for (linkAddr in props.linkAddresses) {
+                        val ip = (linkAddr.address as? Inet4Address)?.hostAddress
+                        if (!ip.isNullOrBlank()) add(ip)
+                    }
+                }
+            }
+        }.getOrDefault(emptySet())
+
     @Synchronized
     fun stop() {
         registrationGeneration++
         unregisterActiveServiceAndWait(wait = false)
         registeredSsid = null
         registeredWithMac = null
+        registeredAsDuplicate = false
+        registeredActualName = SERVICE_NAME
         tcpAcceptCount = 0
         httpRequestCount = 0
         registeredNetwork = null
@@ -632,7 +718,12 @@ class CarPlayCtrlAdvertiser(
     ): NsdManager.RegistrationListener =
         object : NsdManager.RegistrationListener {
             override fun onServiceRegistered(serviceInfo: NsdServiceInfo) {
-                log("$TAG: mDNS 注册回调 ${serviceInfo.serviceName} callbackNetwork=${if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) serviceInfo.network else "(API<33)"} callbackPort=${serviceInfo.port} listenerPort=$port（回调端口可能未填充）")
+                val actualName = serviceInfo.serviceName ?: SERVICE_NAME
+                registeredActualName = actualName
+                if (PeerOnceCarDetector.isDuplicateServiceName(actualName, SERVICE_NAME)) {
+                    registeredAsDuplicate = true
+                }
+                log("$TAG: mDNS 注册回调 $actualName callbackNetwork=${if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) serviceInfo.network else "(API<33)"} callbackPort=${serviceInfo.port} listenerPort=$port（回调端口可能未填充）")
             }
 
             override fun onRegistrationFailed(

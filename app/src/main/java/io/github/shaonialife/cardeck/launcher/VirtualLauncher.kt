@@ -1263,6 +1263,10 @@ object VirtualLauncher {
         }
     }
 
+    /** 保持虚拟屏与桌面/应用任务存活，仅热切换（或暂停解绑）合成器输出编码 Surface。 */
+    fun swapOutputSurface(encoderSurface: Surface?): Boolean =
+        composer?.swapOutputSurface(encoderSurface) ?: false
+
     /** 受信屏标记：true 时虚拟屏由 shell UserService 持有，须经服务释放。 */
     @Volatile
     private var displaysViaService = false

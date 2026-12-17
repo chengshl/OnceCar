@@ -49,10 +49,9 @@
   - `app/src/test/java/io/github/shaonialife/cardeck/update/GitLabReleaseFeedTest.kt`
   - 清理 `MainActivity.kt`、`UpdateCenterActivity.kt`、`BuickUpdater.kt`、`ExperimentalUpdates.kt` 对私有通道的引用，或切换为纯 GitHub Releases 检查/离线构建模式。
   - `app/build.gradle.kts`：移除私有默认 `CARDECK_UPDATE_BASE_URL`、更新 `appVersionName` 为公开版本号，清理不必要的 `exp` 私有后缀配置。
-- 删除私有基础设施与网关工具目录：
-  - `.gitlab-ci.yml`、`ci/`、`tools/gateway/`、`tools/mcp/`
-  - `tools/release/prepare_private_log_apk.py`、`tools/release/publish_gitlab_release.py`、`tools/release/publish_private_update.py`、`tools/release/test_publish_private_update.py`
-  - `docs/GATEWAY-PROBE.md` 及 `.github/workflows/` 下针对旧 E5/内部流水线的一次性 workflow（公开仓库仅保留通用构建/单测/Lint 与 `privacy-guard.yml`）。
+- 删除私有基础设施与构建发布脚本：
+  - `.gitlab-ci.yml`、`ci/`、`AGENTS.md`、`docs/RELEASE-COPY.md`、`tools/release/`
+  - 公开仓库 `.github/workflows/` 仅保留通用构建/单测/Lint、发版与 `privacy-guard.yml`。
 
 ### 2.3 测试夹具脱敏（`public_repo_guard.py` 零告警）
 对以下单元测试中的样例值做标准占位替换（仅改测试输入字符串，不改业务代码行为）：
@@ -67,9 +66,15 @@
 
 ---
 
-## 3. 公开导出树发布前强制门禁
+## 3. 一键 Clean Export 与公开导出树门禁
 
-在公开导出目录内依次执行，**全部通过**才允许打 tag 并上传 GitHub Release：
+在私有仓库 `main` 根目录直接执行自动化导出脚本生成独立公开导出树：
+
+```bash
+python3 tools/release/export_public_repo.py --output build/public-export/OnceCar-v1.0.0 --version 1.0.0
+```
+
+导出脚本会自动执行物理移除、离线 UI/声明重写、测试夹具脱敏、恢复 `gradlew` 可执行位、生成公开 `.github/workflows/{privacy-guard,android-ci,release-apk}.yml`，并默认运行以下全部源码门禁（任一项失败即阻断）：
 
 ```bash
 # 1. 源码隐私与敏感信息扫描（必须 0 finding）
@@ -78,15 +83,24 @@ python3 tools/security/public_repo_guard.py
 # 2. 源码日志上传物理移除门禁（必须输出 PUBLIC_NO_LOG_UPLOAD_SOURCE=PASS）
 python3 tools/security/public_no_log_upload.py
 
-# 3. 单元测试、Lint 与正式构建
+# 3. 安全脚本自测
+python3 -m unittest discover -s tools/security -p 'test_*.py'
+
+# 4. 单元测试、Lint 与正式构建
 ./gradlew :app:testReleaseUnitTest :app:lintDebug :app:assembleRelease
 ```
 
 ---
 
-## 4. 公开 APK 产物审计（不可跳过）
+## 4. 公开 APK 产物审计与 GitHub 正式签名发版（不可跳过）
 
-源码通过不代表编译产物洁净，发布 APK 前必须执行以下四项检查：
+源码通过不代表编译产物洁净。公开仓库内置 `.github/workflows/release-apk.yml`（推送 `vMAJOR.MINOR.PATCH` 标签或手动触发），需预先在 GitHub Actions Secrets 配置 4 项独立公开签名参数：
+- `RELEASE_KEYSTORE_BASE64`（PKCS12/JKS 密钥库 Base64）
+- `RELEASE_KEYSTORE_PASSWORD`
+- `RELEASE_KEY_ALIAS`
+- `RELEASE_KEY_PASSWORD`
+
+发布流水线会自动完成并强制执行以下四项检查：
 
 1. **签名校验**：
    ```bash
@@ -96,12 +110,13 @@ python3 tools/security/public_no_log_upload.py
 2. **Manifest 与包身份检查**：
    ```bash
    aapt dump badging OnceCar-v1.0.0.apk
-   aapt dump xmltree OnceCar-v1.0.0.apk AndroidManifest.xml
    ```
-   确认包名、版本名/版本号正确，且 **不含** `GatewayLogService` 等私有服务组件。
-3. **DEX 与资源/Assets 审计**：
-   - 检查解压后的 `assets/` 中不含任何私有种子配置或凭据文件。
-   - 扫描 DEX 字符串与资源表，确认不包含 `GatewayLogService`、`GatewayProbe`、`GatewayLogRuntime`、`/v1/logs/batches`、私有域名或 Token 字段名。
+   确认包名（`wiki.once.car`）与版本名正确，且 **不含** `GatewayLogService` 等私有服务组件。
+3. **DEX 与资源/Assets 自动化审计**：
+   ```bash
+   python3 tools/security/audit_public_apk.py OnceCar-v1.0.0.apk
+   ```
+   扫描 `AndroidManifest.xml`、`resources.arsc`、全部 `classes*.dex` 及 `assets/`，确认零私有上传类、零种子文件、零私有域名及凭据标记（输出 `PUBLIC_APK_AUDIT=PASS`）。
 4. **校验和与 Release 说明**：
    - 生成 `OnceCar-v1.0.0.apk.sha256`，与 APK 一同上传。
    - 在 GitHub Release Notes 中附带功能摘要、适用环境（Android 12+ / Shizuku / 别克 E5 已实测）、APK SHA-256 与签名证书 SHA-256 指纹。

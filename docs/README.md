@@ -14,6 +14,5 @@
 
 | 文档 | 说明 |
 | --- | --- |
-| [PROTOCOL-NOTES.md](PROTOCOL-NOTES.md) | 无线 CarPlay / iAP2 / mDNS / AirPlay 协议实现笔记 |
+| [PROTOCOL-NOTES.md](PROTOCOL-NOTES.md) | 无线 CarPlay / iAP2 / mDNS / AirPlay 协议与别克 E5（B233）兼容笔记 |
 | [BUICK-E5-T57-TOUCH-HID-NORMALIZATION.md](BUICK-E5-T57-TOUCH-HID-NORMALIZATION.md) | 别克 E5（B233）HID 逻辑触控坐标归一化分析 |
-| [CARLIFE-GATEWAY-FEASIBILITY.md](CARLIFE-GATEWAY-FEASIBILITY.md) | CarLife 协议与架构可行性调研 |

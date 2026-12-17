@@ -199,7 +199,12 @@ class ConnectFragment : Fragment() {
             HeroState.CONNECTED -> {
                 heroStateText.text = "已连接"
                 val duration = PhoneUiFormatter.formatDuration(h.currentConnectedElapsedMs())
-                heroSubline.text = "$duration · 分辨率 ${h.currentScalePercent()}% · ${h.currentActualFps()}/${h.currentTargetFps()} fps"
+                heroSubline.text =
+                    if (h.isScreenPausedByCar()) {
+                        "$duration · 车机处于原车界面（音频/会话在线）"
+                    } else {
+                        "$duration · 分辨率 ${h.currentScalePercent()}% · ${h.currentActualFps()}/${h.currentTargetFps()} fps"
+                    }
                 styleCta(R.drawable.bg_cta_outline_err, R.color.m3_error, R.drawable.ic_power, "断开连接", 1f)
             }
         }

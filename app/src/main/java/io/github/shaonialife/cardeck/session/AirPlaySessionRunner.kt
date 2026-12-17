@@ -60,6 +60,9 @@ internal class AirPlaySessionRunner(
     var currentHiddenSource: HiddenDisplaySource? = null
 
     @Volatile
+    private var screenLifecycle: ScreenStreamLifecycleCoordinator? = null
+
+    @Volatile
     var currentSharedSecret: ByteArray? = null
 
     @Volatile
@@ -220,6 +223,8 @@ internal class AirPlaySessionRunner(
 
     fun linkHealthWarning(): String? = currentClient?.linkHealthWarning()
 
+    fun isScreenPausedByCar(): Boolean = screenLifecycle?.isPausedByCar() == true
+
     fun hotUpdateEndpoint(
         attemptId: Long,
         endpoint: Iap2SenderSession.CarPlayEndpoint,
@@ -243,9 +248,12 @@ internal class AirPlaySessionRunner(
         val retiredHidden: HiddenDisplaySource?
         val retiredClient: AirPlayClient?
         val retiredDisplayUuid: String?
+        val retiredLifecycle: ScreenStreamLifecycleCoordinator?
         synchronized(lock) {
             if (expectedAttemptId != null && activeAttemptId != expectedAttemptId) return
             activeAttemptId = -1L
+            retiredLifecycle = screenLifecycle
+            screenLifecycle = null
             retiredVideo = videoSender
             videoSender = null
             retiredAudio = audioSender
@@ -261,6 +269,7 @@ internal class AirPlaySessionRunner(
             retiredClient?.cancelled = true
         }
         val cleanup = {
+            retiredLifecycle?.close()
             unregisterNowPlayingRelay()
             if (attemptTeardown && retiredClient != null) {
                 runCatching { retiredClient.tryTeardownBuickScreen(retiredDisplayUuid) }
@@ -269,6 +278,8 @@ internal class AirPlaySessionRunner(
             retiredVideo?.stop()
             retiredClient?.onFeedbackStreams = null
             retiredClient?.onVideoKeyFrameRequested = null
+            retiredClient?.onScreenChangeModesApplied = null
+            retiredClient?.onScreenRequestUi = null
             retiredAudio?.stop()
             retiredHidden?.release()
             TouchRouter.reset()
@@ -386,11 +397,163 @@ internal class AirPlaySessionRunner(
                     currentSharedSecret = keys.sharedSecret
                     currentAudioHost = client.activeHost
                 }
+                var pendingVideoW = 0
+                var pendingVideoH = 0
+                var pendingVideoDensity = 0
+                var pendingSafeViewport: BuickViewport? = null
+                val sessionHost = client.activeHost
+
+                lateinit var lifecycle: ScreenStreamLifecycleCoordinator
+                fun createVideoSender(
+                    streamInfo: AirPlayClient.ScreenStreamInfo,
+                    targetHost: String,
+                ): VideoSender {
+                    lateinit var created: VideoSender
+                    created =
+                        VideoSender(
+                            host = targetHost,
+                            dataPort = streamInfo.dataPort,
+                            frameCipher = streamInfo.cipher,
+                            keepAliveWithStats = setup.keepAliveSendStatsAsBody,
+                            carWifiNetwork = client.sessionWifiNetwork(),
+                            sourceAddress = client.sessionLocalAddress(),
+                            stalledStreamTimeoutMs = if (setup.receiverModel == "B233") 20_000L else 0L,
+                            width = pendingVideoW,
+                            height = pendingVideoH,
+                            targetFps = activeTargetFps,
+                            log = log,
+                            onEnded = {
+                                val isCurrent =
+                                    synchronized(lock) {
+                                        currentClient === client && videoSender === created
+                                    }
+                                if (!lifecycle.handleUnexpectedVideoEnd(isCurrentSender = isCurrent)) {
+                                    onStreamEnded()
+                                }
+                            },
+                        )
+                    return created
+                }
+
+                lifecycle =
+                    ScreenStreamLifecycleCoordinator(
+                        ops =
+                            object : ScreenStreamLifecycleCoordinator.Ops {
+                                override fun isSessionAlive(): Boolean =
+                                    isAttemptActive() &&
+                                        currentClient === client &&
+                                        client.isControlSessionAlive()
+
+                                override fun isScreenOwnedByPhone(): Boolean =
+                                    client.isScreenOwnedByController()
+
+                                override fun resourceSummary(): String = client.resourceSummary()
+
+                                override fun claimScreenFromRequestUi(): Boolean =
+                                    client.claimScreenFromRequestUi()
+
+                                override fun claimScreenIfNotBorrowed(): Boolean =
+                                    client.claimScreenIfNotBorrowed()
+
+                                override fun publishModesChanged(reason: String): Boolean =
+                                    client.republishModes(reason)
+
+                                override fun detachComposerOutput(): Boolean =
+                                    currentHiddenSource?.swapOutputSurface(null) == true
+
+                                override fun stopCurrentVideoSilently() {
+                                    val active =
+                                        synchronized(lock) {
+                                            if (currentClient !== client) return
+                                            val old = videoSender
+                                            videoSender = null
+                                            old
+                                        }
+                                    active?.stopSilently()
+                                }
+
+                                override fun teardownScreenStream(): Boolean =
+                                    client.teardownScreenStream(setup.displayUuid)
+
+                                override fun setupAndStartScreenStream(): Boolean {
+                                    val targetHost = sessionHost ?: return false
+                                    if (!isSessionAlive() || pendingVideoW <= 0 || pendingVideoH <= 0) {
+                                        return false
+                                    }
+                                    val rebuilt =
+                                        client.runScreenStream(keys.sharedSecret, setup.displayUuid)
+                                            ?: return false
+                                    if (!isSessionAlive() || !client.isScreenOwnedByController()) {
+                                        client.teardownScreenStream(setup.displayUuid, rebuilt.streamConnectionId)
+                                        return false
+                                    }
+                                    val replacement = createVideoSender(rebuilt, targetHost)
+                                    synchronized(lock) {
+                                        if (!isAttemptActive() || currentClient !== client) {
+                                            replacement.stopSilently()
+                                            return false
+                                        }
+                                        videoSender = replacement
+                                    }
+                                    if (!replacement.openDataPort()) {
+                                        replacement.stopSilently()
+                                        synchronized(lock) { if (videoSender === replacement) videoSender = null }
+                                        client.teardownScreenStream(setup.displayUuid, rebuilt.streamConnectionId)
+                                        return false
+                                    }
+                                    // 初次建链已完成会话级 RTSP RECORD；运行期重建单流（type=110）严禁再发 RECORD。
+                                    // 实车证实（2026-12-17 11:09/11:23/11:24）：对 B233 补发 RECORD 会触发车机重激活会话，
+                                    // 立即反手下发 changeModes(screen:TAKE) 抢回主屏并重置虚拟 iAP2（StopHID + DETECT）。
+                                    var swapped = false
+                                    val started =
+                                        replacement.start { newSurface ->
+                                            swapped = currentHiddenSource?.swapOutputSurface(newSurface) == true
+                                            log("SCREEN-LIFECYCLE: 合成器热切换输出 Surface ok=$swapped")
+                                        }
+                                    if (!started || !swapped) {
+                                        replacement.stopSilently()
+                                        synchronized(lock) { if (videoSender === replacement) videoSender = null }
+                                        client.teardownScreenStream(setup.displayUuid, rebuilt.streamConnectionId)
+                                        return false
+                                    }
+                                    // 预约 400ms 延迟二次 VideoConfig + IDR 补发，兜底车机 Surface 晚于 SETUP 绑定的窗口
+                                    replacement.requestSyncFrame(resendConfig = true, reason = "切屏单流重建就绪")
+                                    return true
+                                }
+
+                                override fun rearmHidInputModes() {
+                                    setup.hidDeviceUuids.forEach { uuid ->
+                                        client.sendHidSetInputMode(uuid, mode = 0)
+                                    }
+                                }
+
+                                override fun requestSoftRecovery(
+                                    resendConfig: Boolean,
+                                    reason: String,
+                                ) {
+                                    videoSender?.requestSyncFrame(resendConfig = resendConfig, reason = reason)
+                                }
+                            },
+                        log = log,
+                    )
+                synchronized(lock) {
+                    if (!isAttemptActive() || currentClient !== client) {
+                        lifecycle.close()
+                        return@run
+                    }
+                    screenLifecycle = lifecycle
+                }
                 client.onMediaKey = { keyCode ->
                     eventDispatcher.emitMediaKey(keyCode)
                 }
                 client.onVideoKeyFrameRequested = { resendConfig, reason ->
                     videoSender?.requestSyncFrame(resendConfig = resendConfig, reason = reason)
+                }
+                client.onScreenChangeModesApplied = { wasScreenPhone, nowScreenPhone, summary ->
+                    lifecycle.onChangeModesApplied(wasScreenPhone, nowScreenPhone, summary)
+                }
+                client.onScreenRequestUi = {
+                    lifecycle.onRequestUi()
                 }
                 client.onVirtualIapAuthenticated = {
                     Bg.run("buick-t44-rfcomm-handover") {
@@ -429,7 +592,7 @@ internal class AirPlaySessionRunner(
                     return@run
                 }
 
-                val host = client.activeHost
+                val host = sessionHost
                 if (host != null && setup.keepAlivePort != null) {
                     client.startKeepAlive(host, setup.keepAlivePort!!)
                 }
@@ -448,10 +611,6 @@ internal class AirPlaySessionRunner(
                     }
                 }
 
-                var pendingVideoW = 0
-                var pendingVideoH = 0
-                var pendingVideoDensity = 0
-                var pendingSafeViewport: BuickViewport? = null
                 if (host != null) {
                     val scalePct = DisplayPrefs.scalePercent(context.applicationContext)
                     val scale = scalePct / 100f
@@ -514,24 +673,10 @@ internal class AirPlaySessionRunner(
                     pendingVideoH = streamH
                     pendingVideoDensity = (420f * minOf(streamW, streamH) / 540f).toInt().coerceIn(120, 1680)
 
-                    val createdSender =
-                        VideoSender(
-                            host = host,
-                            dataPort = screen.dataPort,
-                            frameCipher = screen.cipher,
-                            keepAliveWithStats = setup.keepAliveSendStatsAsBody,
-                            carWifiNetwork = client.sessionWifiNetwork(),
-                            sourceAddress = client.sessionLocalAddress(),
-                            stalledStreamTimeoutMs = if (setup.receiverModel == "B233") 20_000L else 0L,
-                            width = streamW,
-                            height = streamH,
-                            targetFps = fps,
-                            log = log,
-                            onEnded = { onStreamEnded() },
-                        )
+                    val createdSender = createVideoSender(screen, host)
                     synchronized(lock) {
                         if (!isAttemptActive() || currentClient !== client) {
-                            createdSender.stop()
+                            createdSender.stopSilently()
                             return@run
                         }
                         videoSender = createdSender
@@ -551,24 +696,27 @@ internal class AirPlaySessionRunner(
                     return@run
                 }
 
+                var initialScreenStarted = false
                 if (host != null) {
                     val videoW = pendingVideoW
                     val videoH = pendingVideoH
                     val videoDensity = pendingVideoDensity
-                    videoSender?.start { surface ->
-                        val sourceDisplay =
-                            HiddenDisplaySource(
-                                context.applicationContext,
-                                log = log,
-                                safeViewport = pendingSafeViewport,
+                    initialScreenStarted =
+                        videoSender?.start { surface ->
+                            val sourceDisplay =
+                                HiddenDisplaySource(
+                                    context.applicationContext,
+                                    log = log,
+                                    safeViewport = pendingSafeViewport,
+                                )
+                            currentHiddenSource = sourceDisplay
+                            val ok = sourceDisplay.attach(surface, videoW, videoH, videoDensity)
+                            log(
+                                "MODE: 隐形屏 ${if (ok) "已启动（高德车机版优先）display=${sourceDisplay.displayId}" else "启动失败（Shizuku 就绪？）"}",
                             )
-                        currentHiddenSource = sourceDisplay
-                        val ok = sourceDisplay.attach(surface, videoW, videoH, videoDensity)
-                        log(
-                            "MODE: 隐形屏 ${if (ok) "已启动（高德车机版优先）display=${sourceDisplay.displayId}" else "启动失败（Shizuku 就绪？）"}",
-                        )
-                    }
+                        } == true
                 }
+                lifecycle.activate(initialStreamActive = initialScreenStarted)
 
                 completedStreaming = true
                 onStreamStarted()
@@ -580,9 +728,9 @@ internal class AirPlaySessionRunner(
                 startAudioChannel(context, client, keys.sharedSecret, host)
 
                 if (isAttemptActive() && currentClient === client && client.isBuickB233()) {
-                    // B233 初始主屏归车机，音视频就绪后再确认一次主屏归属并补发关键帧，避免刚连上停在原车界面
-                    client.reassertScreenAfterRecord()
-                    videoSender?.requestSyncFrame(resendConfig = false, reason = "建链就绪切屏")
+                    // B233 初始主屏或音频补发 RECORD 后可能暂时被车机 TAKE；
+                    // 交由串行协调器确认归属，若流已被暂拆则不重发 RECORD 直接重建并拉起主屏。
+                    lifecycle.reassertInitialScreen(reason = "建链就绪切屏", armGraceWindow = true)
                 }
             } catch (error: Throwable) {
                 log("AIRPLAY: 配对线程异常 - ${error.message ?: error.javaClass.simpleName}")
